@@ -14,7 +14,8 @@ import bmoe
 from bmoe import ref
 
 SO = next(pathlib.Path(bmoe.__file__).parent.glob("_C*.so"))
-BUILD = hashlib.sha256(SO.read_bytes()).hexdigest()[:12]
+PY = sorted(pathlib.Path(bmoe.__file__).parent.glob("*.py"))
+BUILD = hashlib.sha256(b"".join(f.read_bytes() for f in [SO, *PY])).hexdigest()[:12]  # any code change reruns rows
 
 
 class Rows:

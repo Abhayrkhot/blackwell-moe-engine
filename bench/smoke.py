@@ -58,7 +58,7 @@ for T, E, N, K in [(4096, 8, 4096, 4096), (4096, 64, 2048, 2048), (512, 64, 2048
         for reuse in (False, True):
             R.run(dict(step="speed", kernel=k, T=T, E=E, N=N, K=K, skew=0, reuse=reuse),
                   lambda: speed(k, T, E, N, K, 0, reuse))
-for k in ("bf16_1sm_n256", "bf16_2sm_n256", "fp4_1sm_n256", "fp4_2sm_n256"):
+for k in bmoe.kernels():
     for T, topk, E, H, I in [(64, 8, 64, 2048, 1024), (2048, 8, 64, 2048, 1024)]:
         R.run(dict(step="block", kernel=k, T=T, topk=topk, E=E, H=H, I=I), lambda: block(k, T, topk, E, H, I))
 print("failed rows:", R.failed)

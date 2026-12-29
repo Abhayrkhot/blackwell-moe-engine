@@ -21,22 +21,24 @@ import bmoe
 
 PATH = pathlib.Path(os.environ.get("BMOE_TUNE_CACHE", "~/.cache/bmoe/tune.json")).expanduser()
 KERNELS = {
-    "fp4": ["fp4_1sm_n256", "fp4_1sm_n192", "fp4_1sm_n128", "fp4_2sm_n256", "fp4_swap2sm_n128", "fp4_burst2sm_n256"],
-    "bf16": ["bf16_1sm_n256", "bf16_2sm_n256", "bf16_swap1sm_n64", "bf16_swap2sm_n64"],
+    "fp4": ["fp4_1sm_n256", "fp4_1sm_n192", "fp4_2sm_n256", "fp4_swap2sm_n128", "fp4_tma1sm_n256", "fp4_tma2sm_n256"],
+    "bf16": ["bf16_swap1sm_n64", "bf16_swap2sm_n64", "bf16_tma1sm_n128", "bf16_tma1sm_n256", "bf16_tma2sm_n256"],
 }
 _cache = None
 
 
 def candidates(precision):
-    return [dict(kernel=k, cluster=c, raster_n=r) for k in KERNELS[precision] for c in ((1, 1), (2, 1))
-            for r in (False, True)]
+    return [dict(kernel=k, cluster=c, raster_n=r) for k in KERNELS[precision] for c in ((1, 1), (2, 1), (2, 2), (2, 4))
+            for r in (False, True) if not ("2sm" in k and c == (2, 1))]  # 2-SM tiles make (1, 1) a pair already
 
 
 def default(precision, E, S, K):
     """Rule of thumb from the B300 measurements, used until a workload has been tuned."""
     if precision == "bf16":
-        return dict(kernel="bf16_swap2sm_n64" if K <= 2048 or S <= 128 * E else "bf16_2sm_n256")
-    return dict(kernel="fp4_1sm_n256" if S < 256 * E else "fp4_2sm_n256")
+        return dict(kernel="bf16_swap2sm_n64" if S <= 128 * E else "bf16_tma2sm_n256")
+    if S < 256 * E:
+        return dict(kernel="fp4_1sm_n256")
+    return dict(kernel="fp4_tma2sm_n256" if K <= 1024 else "fp4_2sm_n256", cluster=(2, 2))
 
 
 @functools.lru_cache(1)
@@ -107,7 +109,7 @@ def tune(precision, counts, N, K, measure=None, quick=5, final=30, keep=4):
     measure = measure or gemm_timer(precision, counts, N, K)
     E, S = len(counts), sum(counts)
     cands = candidates(precision)
-    base = dict(default(precision, E, S, K), cluster=(1, 1), raster_n=False)
+    base = {**dict(cluster=(1, 1), raster_n=False), **default(precision, E, S, K)}
     short = sorted(cands, key=lambda c: measure(c, quick))[:keep]
     # Two passes in opposite order, so drift during the run does not favour whoever goes first.
     runs = [base] + [c for c in short if c != base]

@@ -36,10 +36,7 @@ inline void cutlass_ok(cutlass::Status s, const char* what) {
     throw std::runtime_error(std::string(what) + ": " + cutlassGetStatusString(s));
 }
 
-// How a kernel reads weights ahead of shared memory (patches/cutlass-4.9.1-prefetch.patch).
-enum class Ahead { None, Rolling, Burst };
-
-template <bool TwoSm, int TileN, bool Swap = false, Ahead A = Ahead::None>
+template <bool TwoSm, int TileN, bool Swap = false>
 struct Fp4Traits {
   static constexpr bool kSwap = Swap;
   static constexpr bool kFp4 = true;
@@ -50,16 +47,8 @@ struct Fp4Traits {
   using InB = InA;
   static constexpr int kAlignIn = 32;
   using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::Int<TileN>, cute::Int<768>>;
-  template <class None, class Rolling, class Burst>
-  using Pick = std::conditional_t<A == Ahead::None, None, std::conditional_t<A == Ahead::Rolling, Rolling, Burst>>;
-  using Sched = std::conditional_t<
-      TwoSm,
-      Pick<cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103,
-           cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103Rolling,
-           cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103Burst>,
-      Pick<cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103,
-           cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103Rolling,
-           cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103Burst>>;
+  using Sched = std::conditional_t<TwoSm, cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103,
+                                   cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103>;
 };
 
 template <bool TwoSm, int TileN, bool Swap = false>
@@ -93,13 +82,12 @@ struct Arrays {
 template <class SfConfig, bool Fp4, bool Swap, class Arr, class SA, class SB, class SD>
 __global__ void prep_kernel(Arr o, int E, int N, int K, int Npad, const int* off, const int* poff,
                             const char* a, const char* asf, const char* w, const char* wsf, char* d,
-                            const float* alpha, int min_rows, int max_rows, SA sa, SB sb, SD sd) {
+                            const float* alpha, SA sa, SB sb, SD sd) {
   cutlass::arch::launch_dependent_grids();  // a dependent GEMM may begin its setup; it waits before reading
   int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= E) return;
   const long r0 = off[e];
-  int M = off[e + 1] - off[e];
-  if (M < min_rows || M >= max_rows) M = 0;
+  const int M = off[e + 1] - off[e];
   const long row_bytes = Fp4 ? K / 2 : 2L * K;
   const void* tok = a + r0 * row_bytes;
   const void* wts = w + long(e) * N * row_bytes;
@@ -126,7 +114,8 @@ struct NoSf {
   using LayoutSF = int;
 };
 
-template <class T, bool TwoSm>
+// TmaOut: outputs go through shared memory and the TMA engine instead of straight from registers.
+template <class T, bool TwoSm, bool TmaOut = false>
 struct Kernel final : GemmKernelBase {
   using Problem = cutlass::gemm::GroupProblemShape<cute::Shape<int, int, int>>;
   using Shape3 = typename Problem::UnderlyingProblemShape;
@@ -135,12 +124,21 @@ struct Kernel final : GemmKernelBase {
   using ColMajor = cutlass::layout::ColumnMajor;
   using LayoutD = std::conditional_t<T::kSwap, ColMajor, RowMajor>;
   using Cluster = cute::Shape<int, int, cute::_1>;
-  using EpiSched = std::conditional_t<TwoSm, cutlass::epilogue::PtrArrayNoSmemWarpSpecialized2Sm,
-                                      cutlass::epilogue::PtrArrayNoSmemWarpSpecialized1Sm>;
+  // 32 bytes, so stores cover whole memory sectors. A 16-byte store makes the memory system merge half sectors.
+  static constexpr int kAlignOut = 16;
+  using EpiSched = std::conditional_t<
+      TmaOut,
+      std::conditional_t<TwoSm, cutlass::epilogue::PtrArrayTmaWarpSpecialized2Sm,
+                         cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm>,
+      std::conditional_t<TwoSm, cutlass::epilogue::PtrArrayNoSmemWarpSpecialized2Sm,
+                         cutlass::epilogue::PtrArrayNoSmemWarpSpecialized1Sm>>;
+  using ElemC = std::conditional_t<TmaOut, void, ElemD>;  // there is no input to add; void drops its buffers
+  // Named explicitly: with the default, CUTLASS sends BF16 through an older output path without 32-byte stores.
+  using Fusion = cutlass::epilogue::fusion::LinearCombination<ElemD, float, ElemC, float>;
   using Epi = typename cutlass::epilogue::collective::CollectiveBuilder<
       typename T::Arch, typename T::OpClass, typename T::Tile, Cluster,
-      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElemD, LayoutD*, 8, ElemD, LayoutD*, 8,
-      EpiSched>::CollectiveOp;
+      cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElemC, LayoutD*, kAlignOut, ElemD, LayoutD*, kAlignOut,
+      EpiSched, Fusion>::CollectiveOp;
   using Main = typename cutlass::gemm::collective::CollectiveBuilder<
       typename T::Arch, typename T::OpClass, typename T::InA, RowMajor*, T::kAlignIn, typename T::InB, ColMajor*,
       T::kAlignIn, float, typename T::Tile, Cluster,
@@ -214,7 +212,7 @@ struct Kernel final : GemmKernelBase {
     auto ca = (const E_**)r.pa;
     auto cb = (const E_**)r.pb;
     auto cd = (ElemD**)r.pd;
-    auto cc = (const ElemD**)r.pd;
+    auto cc = (const ElemC**)r.pd;
     if constexpr (T::kFp4) {
       return {cutlass::gemm::GemmUniversalMode::kGrouped,
               {g.E, r.shape, nullptr},
@@ -247,23 +245,25 @@ struct Kernel final : GemmKernelBase {
     SB sb = cutlass::make_cute_packed_stride(SB{}, {g.N, g.K, 1});
     SD sd = cutlass::make_cute_packed_stride(SD{}, {g.N, g.N, 1});
     if (g.part != Part::Multiply) {
-    prep_kernel<SfCfg, T::kFp4, T::kSwap><<<(g.E + 127) / 128, 128, 0, st>>>(
+      prep_kernel<SfCfg, T::kFp4, T::kSwap><<<(g.E + 127) / 128, 128, 0, st>>>(
         r, g.E, g.N, g.K, (g.N + 127) / 128 * 128, g.offsets, g.pad_offsets, (const char*)g.a, (const char*)g.a_sf,
-        (const char*)g.w, (const char*)g.w_sf, (char*)g.out, g.alpha, g.min_rows, g.max_rows, sa, sb, sd);
-    cuda_ok(cudaGetLastError(), "prep kernel");
+        (const char*)g.w, (const char*)g.w_sf, (char*)g.out, g.alpha, sa, sb, sd);
+      cuda_ok(cudaGetLastError(), "prep kernel");
     }
-    if (g.part == Part::Prepare) return;
+    // Whichever call comes first on a workspace sets the kernel up, including Prepare: Multiply then relies on it.
+    // With reuse_init the TMA descriptor templates already in the workspace are kept.
     Gemm gemm;
     cutlass_ok(Gemm::can_implement(args), "can_implement");
     void* cws = (char*)g.ws + used;
-    // With reuse_init the TMA descriptor templates already in the workspace are kept.
     cutlass_ok(g.reuse_init ? gemm.update(args, cws) : gemm.initialize(args, cws, st), "initialize");
-    cutlass_ok(gemm.run(st, nullptr, g.pdl), "run");
+    if (g.part == Part::Prepare) return;
+    // After its own prep kernel the GEMM can always overlap: prep releases it at once and it waits before reading.
+    cutlass_ok(gemm.run(st, nullptr, g.pdl || g.part == Part::All), "run");
   }
 };
 
 }  // namespace bme
 
-#define BME_KERNEL(id, traits, two)                       \
-  static const bme::Kernel<traits, two> id##_impl(#id);   \
+#define BME_KERNEL(id, traits, ...)                                \
+  static const bme::Kernel<traits, __VA_ARGS__> id##_impl(#id);   \
   static bme::Register id##_reg(&id##_impl);

@@ -55,6 +55,6 @@ def parts(kernel, T, E, topk, H, I):
 
 for E, topk, H, I in SHAPES:
     for T in (8, 64, 512, 2048, 8192):
-        for k in ("bf16_2sm_n256", "fp4_1sm_n256", "fp4_2sm_n256"):
+        for k in ("auto-bf16", "auto"):
             R.run(dict(kernel=k, T=T, E=E, topk=topk, H=H, I=I), lambda: parts(k, T, E, topk, H, I))
 print("failed rows:", R.failed)

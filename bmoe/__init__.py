@@ -101,11 +101,9 @@ class Workspace:
 
 
 def grouped_gemm(kernel, a, w, groups: Groups, N, K, *, out, ws: Workspace, alpha=None, sm_count=0, cluster=(1, 1),
-                 raster_n=False, reuse=False, rows=(0, 1 << 30), part=0,
-                 pdl=False):
+                 raster_n=False, reuse=False, part=0, pdl=False):
     """out[rows of e] = a[rows of e] @ w[e].T in one launch. NVFP4 kernels take QTensors, BF16 takes tensors.
 
-    Only experts with rows[0] <= token count < rows[1] are computed; the rest of `out` is left alone.
     part: 0 runs everything, 1 only writes the per-expert arguments, 2 only multiplies (after a matching part 1).
     pdl: overlap this kernel's setup with the end of the previous kernel on the stream."""
     fp4 = kernel.startswith("fp4")
@@ -117,5 +115,5 @@ def grouped_gemm(kernel, a, w, groups: Groups, N, K, *, out, ws: Workspace, alph
         args = (a, None, w, None)
     buf, same = ws.get(kernel, groups.E, N, K, out.device, (sm_count, cluster))
     _C.grouped_gemm(kernel, *args, groups.offsets, groups.pad_offsets, alpha.contiguous(), out, buf, N, K, sm_count,
-                    *cluster, raster_n, reuse and same, *rows, part, pdl)
+                    *cluster, raster_n, reuse and same, part, pdl)
     return out

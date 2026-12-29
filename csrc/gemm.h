@@ -26,8 +26,6 @@ struct GemmArgs {
   int sm_count = 0;                  // host: SMs to use, 0 = all
   int cluster_m = 1, cluster_n = 1;  // host: preferred cluster shape
   bool raster_n = false;             // host: rasterize tiles along N first
-  int min_rows = 0;                  // host: only experts with min_rows <= rows < max_rows are computed;
-  int max_rows = 1 << 30;            //       the others get an empty problem (decided on the GPU)
   Part part = Part::All;
   bool pdl = false;                  // host: programmatic dependent launch, start setup while the previous kernel ends
   bool reuse_init = false;           // host: skip the TMA descriptor upload (same shapes and workspace)
