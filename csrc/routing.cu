@@ -39,7 +39,8 @@ __global__ void __launch_bounds__(kThreads)
 // Thread e owns expert e: offsets = exclusive scan of per-expert totals, and hist[b][e] is
 // rewritten in place as the first output position of block b's pairs for expert e.
 __global__ void __launch_bounds__(kMaxExperts)
-    scan_kernel(int* __restrict__ hist, int nblocks, int E, int* __restrict__ offsets) {
+    scan_kernel(int* __restrict__ hist, int nblocks, int E, int* __restrict__ offsets,
+                int* __restrict__ pad) {
   using Scan = cub::BlockScan<int, kMaxExperts>;
   __shared__ typename Scan::TempStorage tmp;
   const int e = threadIdx.x;
@@ -58,6 +59,13 @@ __global__ void __launch_bounds__(kMaxExperts)
     }
   }
   if (e == 0) offsets[E] = all;
+  if (pad) {  // every expert padded to 128 rows, as the NVFP4 scale layout needs
+    int pf, pall;
+    __syncthreads();
+    Scan(tmp).ExclusiveSum((total + 127) & ~127, pf, pall);
+    if (e < E) pad[e] = pf;
+    if (e == 0) pad[E] = pall;
+  }
 }
 
 // Each block places its chunk in input order, kThreads pairs per round. Within a round, pairs of the
@@ -66,7 +74,8 @@ __global__ void __launch_bounds__(kMaxExperts)
 __global__ void __launch_bounds__(kThreads)
     scatter_kernel(const int* __restrict__ ids, const float* __restrict__ weights, int n, int E, int topk,
                    const int* __restrict__ start, int* __restrict__ order, int* __restrict__ a_rows,
-                   float* __restrict__ sorted_w) {
+                   float* __restrict__ sorted_w, const int* __restrict__ off,
+                   const int* __restrict__ pad, int* __restrict__ sf_row, int* __restrict__ inverse) {
   extern __shared__ int sh[];
   int* cnt = sh;                    // [kWarps][E + 1]; column E is the out-of-range sentinel
   int* run = sh + kWarps * (E + 1);  // [E]
@@ -102,6 +111,8 @@ __global__ void __launch_bounds__(kThreads)
       order[pos] = i;
       a_rows[pos] = i / topk;
       if (weights) sorted_w[pos] = weights[i];
+      if (pad) sf_row[pos] = pad[e] + pos - off[e];
+      if (inverse) inverse[i] = pos;
     }
     __syncthreads();  // run[] / cnt[] updates visible before the next round
   }
@@ -135,15 +146,42 @@ __global__ void __launch_bounds__(128) scatter_rows_kernel(const uint16_t* __res
   for (int c = threadIdx.x; c < H; c += blockDim.x) o[c] = to_bf16(from_bf16(in[size_t(r) * H + c]) * s);
 }
 
+// y[t] = sum_k scale[p] * o[p] with p = inverse[t * topk + k]: reads expert-sorted rows directly.
+__global__ void __launch_bounds__(128) combine_sorted_kernel(const uint16_t* __restrict__ o,
+                                                             const int* __restrict__ inverse,
+                                                             const float* __restrict__ scale, uint16_t* __restrict__ y,
+                                                             int topk, int H) {
+  const int t = blockIdx.x;
+  for (int c = threadIdx.x * 4; c < H; c += blockDim.x * 4) {
+    float acc[4] = {};
+    for (int k = 0; k < topk; ++k) {
+      const int p = inverse[t * topk + k];
+      const float s = scale[p];
+      const uint64_t v = *reinterpret_cast<const uint64_t*>(o + size_t(p) * H + c);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[j] += from_bf16(uint16_t(v >> (16 * j))) * s;
+    }
+    uint64_t r = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) r |= uint64_t(to_bf16(acc[j])) << (16 * j);
+    *reinterpret_cast<uint64_t*>(y + size_t(t) * H + c) = r;
+  }
+}
+
 }  // namespace
 
+void combine_sorted(const void* o, const int* inverse, const float* scale, void* y, int T, int topk, int H,
+                    cudaStream_t st) {
+  combine_sorted_kernel<<<T, 128, 0, st>>>((const uint16_t*)o, inverse, scale, (uint16_t*)y, topk, H);
+}
+
 void route(const int* ids, const float* w, int n, int E, int topk, int* hist, int* offsets, int* order, int* a_rows,
-           float* sorted_w, cudaStream_t st) {
+           float* sorted_w, int* pad, int* sf_row, int* inverse, cudaStream_t st) {
   const int nb = route_blocks(n);
   hist_kernel<<<nb, kThreads, E * sizeof(int), st>>>(ids, n, E, hist);
-  scan_kernel<<<1, kMaxExperts, 0, st>>>(hist, nb, E, offsets);
+  scan_kernel<<<1, kMaxExperts, 0, st>>>(hist, nb, E, offsets, pad);
   scatter_kernel<<<nb, kThreads, (kWarps * (E + 1) + E) * sizeof(int), st>>>(ids, w, n, E, topk, hist, order, a_rows,
-                                                                             sorted_w);
+                                                                             sorted_w, offsets, pad, sf_row, inverse);
 }
 
 void scatter_rows(const void* in, const int* order, const float* w, void* out, int rows, int H, cudaStream_t st) {

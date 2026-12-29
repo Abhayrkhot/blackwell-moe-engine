@@ -34,8 +34,12 @@ class Groups:
     """Token rows per expert. Prefix sums live on the GPU; every scale block is padded per expert."""
 
     @classmethod
-    def from_offsets(cls, offsets):
-        return cls(offsets.diff())
+    def from_offsets(cls, offsets, pad_offsets=None):
+        if pad_offsets is None:
+            return cls(offsets.diff())
+        g = cls.__new__(cls)
+        g.E, g.offsets, g.pad_offsets = offsets.numel() - 1, offsets, pad_offsets
+        return g
 
     def __init__(self, counts: torch.Tensor):
         counts = counts.to(torch.int32)

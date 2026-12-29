@@ -103,12 +103,14 @@ static std::vector<Tensor> route(const Tensor& ids, const Tensor& w, int64_t E) 
   need(w, "weights", at::kFloat, n, ids.device());
   Tensor off = at::zeros({E + 1}, ids.options()), ord = at::empty({n}, ids.options());
   Tensor rows = at::empty({n}, ids.options()), sw = at::empty({n}, w.options());
+  Tensor pad = at::zeros({E + 1}, ids.options()), sfr = at::empty({n}, ids.options());
+  Tensor inv = at::empty({n}, ids.options());
   if (n) {
     Tensor hist = at::empty({bme::route_blocks(n) * E}, ids.options());
     bme::route(ids.data_ptr<int>(), w.data_ptr<float>(), n, E, ids.size(1), hist.data_ptr<int>(), off.data_ptr<int>(),
-               ord.data_ptr<int>(), rows.data_ptr<int>(), sw.data_ptr<float>(), stream(ids));
+               ord.data_ptr<int>(), rows.data_ptr<int>(), sw.data_ptr<float>(), pad.data_ptr<int>(), sfr.data_ptr<int>(), inv.data_ptr<int>(), stream(ids));
   }
-  return {off, ord, rows, sw};
+  return {off, ord, rows, sw, pad, sfr, inv};
 }
 
 // Expert outputs in sorted order -> weighted sum per token.
@@ -126,6 +128,74 @@ static Tensor gather_tokens(const Tensor& o, const Tensor& order, const Tensor& 
   return y;
 }
 
+static int64_t sf_bytes_check(const Tensor& sf, int64_t rows, int64_t E, int64_t K) {
+  // the caller sizes scales for the worst padding, 127 extra rows per expert
+  TORCH_CHECK(sf.numel() >= (rows + 127 * E + 127) / 128 * 128 * (K / 16), "scale buffer too small");
+  return rows;
+}
+
+static void gather_quantize(const Tensor& x, const Tensor& xrow, const Tensor& sf_row, Tensor q, Tensor sf, Tensor inv,
+                            int64_t E) {
+  const auto d = x.device();
+  const int64_t S = xrow.numel(), K = x.size(1);
+  TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
+  need(x, "x", at::kBFloat16, 0, d);
+  need(xrow, "xrow", at::kInt, S, d);
+  need(sf_row, "sf_row", at::kInt, S, d);
+  need(q, "q", at::kByte, S * K / 2, d);
+  need(sf, "sf", at::kByte, 0, d);
+  need(inv, "inv", at::kFloat, S, d);
+  if (sf_bytes_check(sf, S, E, K))
+    bme::gather_quantize(x.data_ptr(), xrow.data_ptr<int>(), S, K, sf_row.data_ptr<int>(), q.data_ptr(), sf.data_ptr(),
+                         inv.data_ptr<float>(), stream(x));
+}
+
+static void swiglu_quantize(const Tensor& gu, const Tensor& inv, const Tensor& w, const Tensor& sf_row, Tensor q,
+                            Tensor sf, Tensor post, int64_t E) {
+  const auto d = gu.device();
+  const int64_t S = gu.size(0), I = gu.size(1) / 2;
+  TORCH_CHECK(I % 64 == 0, "I must be a multiple of 64");
+  need(gu, "gu", at::kBFloat16, 0, d);
+  need(inv, "inv", at::kFloat, S, d);
+  need(w, "w", at::kFloat, S, d);
+  need(sf_row, "sf_row", at::kInt, S, d);
+  need(q, "q", at::kByte, S * I / 2, d);
+  need(sf, "sf", at::kByte, 0, d);
+  need(post, "post", at::kFloat, S, d);
+  if (sf_bytes_check(sf, S, E, I))
+    bme::swiglu_quantize(gu.data_ptr(), inv.data_ptr<float>(), w.data_ptr<float>(), S, I, sf_row.data_ptr<int>(),
+                         q.data_ptr(), sf.data_ptr(), post.data_ptr<float>(), stream(gu));
+}
+
+static void gather_bf16(const Tensor& x, const Tensor& xrow, Tensor out) {
+  const int64_t S = xrow.numel(), K = x.size(1);
+  TORCH_CHECK(K % 4 == 0, "K must be a multiple of 4");
+  need(x, "x", at::kBFloat16, 0, x.device());
+  need(xrow, "xrow", at::kInt, S, x.device());
+  need(out, "out", at::kBFloat16, S * K, x.device());
+  if (S) bme::gather_bf16(x.data_ptr(), xrow.data_ptr<int>(), S, K, out.data_ptr(), stream(x));
+}
+
+static void swiglu_bf16(const Tensor& gu, Tensor out) {
+  const int64_t S = gu.size(0), I = gu.size(1) / 2;
+  need(gu, "gu", at::kBFloat16, 0, gu.device());
+  need(out, "out", at::kBFloat16, S * I, gu.device());
+  if (S) bme::swiglu_bf16(gu.data_ptr(), S, I, out.data_ptr(), stream(gu));
+}
+
+static Tensor combine_sorted(const Tensor& o, const Tensor& inverse, const Tensor& scale, int64_t topk) {
+  const int64_t S = o.size(0), H = o.size(1);
+  need(o, "o", at::kBFloat16, S * H, o.device());
+  need(inverse, "inverse", at::kInt, S, o.device());
+  need(scale, "scale", at::kFloat, S, o.device());
+  TORCH_CHECK(H % 4 == 0 && S % topk == 0, "bad shape");
+  Tensor y = at::empty({S / topk, H}, o.options());
+  if (S)
+    bme::combine_sorted(o.data_ptr(), inverse.data_ptr<int>(), scale.data_ptr<float>(), y.data_ptr(), S / topk, topk, H,
+                        stream(o));
+  return y;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kernels", [] {
     std::vector<std::string> v;
@@ -136,6 +206,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("grouped_gemm", &grouped_gemm);
   m.def("quantize", &quantize);
   m.def("route", &route);
+  m.def("gather_quantize", &gather_quantize);
+  m.def("swiglu_quantize", &swiglu_quantize);
+  m.def("gather_bf16", &gather_bf16);
+  m.def("swiglu_bf16", &swiglu_bf16);
+  m.def("combine_sorted", &combine_sorted);
   m.def("gather_tokens", &gather_tokens);
   m.def("sf_offset", &bme::sf_offset);  // CUTLASS's own layout, for tests
 }
