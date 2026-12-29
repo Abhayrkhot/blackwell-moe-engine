@@ -9,9 +9,18 @@
    "timeout_s": 240,
    "worst": 0.8647,
    "wall_s": 894.9,
-   "cost": 0.0,
+   "cost": 0.05,
    "ok": false,
-   "note": "cancelled in the B300 queue; no container started"
+   "note": "15 failed container starts over two launches (import error, bench never ran). Modal metered $0.021 for the first 8; the rest is an estimate"
+  },
+  {
+   "stage": "smoke",
+   "start": "2026-12-28 23:06:20",
+   "timeout_s": 240,
+   "worst": 0.8647,
+   "wall_s": 38.6,
+   "cost": 0.1012,
+   "ok": true
   }
  ]
 }

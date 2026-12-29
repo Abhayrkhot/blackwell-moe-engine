@@ -13,7 +13,8 @@ import time
 import modal
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "modal_runner"))
+# In the container Modal imports this file as /root/app.py, so the runner's folder has a fixed path there.
+sys.path.insert(0, str(ROOT / "modal_runner") if modal.is_local() else "/root/modal_runner")
 import budget  # noqa: E402
 
 image = (
@@ -26,6 +27,18 @@ image = (
 )
 vol = modal.Volume.from_name("bme-results", create_if_missing=True)
 app = modal.App("blackwell-moe-engine", image=image)
+
+
+@app.function(cpu=1, memory=4096, timeout=90, max_containers=1, retries=0)
+def preflight(stage: str):
+    """Same image and imports, no GPU. A container that cannot import would restart forever on a paid GPU."""
+    import py_compile
+
+    sys.path.insert(0, "/root/work")
+    import bmoe
+
+    py_compile.compile(f"/root/work/bench/{stage}.py", doraise=True)
+    return bmoe.kernels()
 
 
 @app.function(gpu="B300", cpu=budget.CORES, memory=budget.GIB * 1024, volumes={"/results": vol}, timeout=600,
@@ -57,6 +70,12 @@ def run_stage(stage: str, args: list[str], deadline_s: int):
 
 @app.local_entrypoint()
 def main(stage: str, timeout: int = 240, args: str = ""):
+    call = preflight.spawn(stage)
+    try:
+        print("preflight ok:", call.get(timeout=240))
+    except BaseException:
+        call.cancel()
+        raise
     d = budget.reserve(stage, timeout)
     # Queueing for a GPU is free, so cost uses the container's own clock. If the run dies before
     # reporting, the ledger keeps its worst case.
