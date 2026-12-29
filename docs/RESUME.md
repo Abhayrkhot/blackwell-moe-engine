@@ -15,7 +15,6 @@ python3 scripts/report.py                                               # rebuil
   If a run is killed: `modal volume get bme-results smoke.jsonl results/`.
 - A finished row is keyed by its settings and the hash of the compiled extension and the Python
   sources. Failed rows are retried; any code change makes every row run again.
-- This repo stays local for now: do not push it to GitHub.
 - Waiting in Modal's GPU queue is free. Modal credit is shared with other apps in the workspace.
 
 ## Build and test (no Modal credit)
@@ -37,7 +36,7 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - [x] Leftovers: cuDNN baseline (`vs_cudnn`), skewed experts, PyTorch loop, quantizer latency (`stages`), CI file
 - [x] Phase 7: 36 block workloads, 385 kernel correctness configurations, plots and report (`docs/RESULTS.md`)
 
-Not done: GitHub CI has never run (the repo is local), B200/SM100 and multi-GPU are out of scope, no real model was
+Not done: B200/SM100 and multi-GPU are out of scope, no real model was
 evaluated, and Compute Sanitizer covered only the quantize, routing and block-logic kernels (on the box GPU, 0 errors).
 
 ## Notes
