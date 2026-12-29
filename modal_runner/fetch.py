@@ -15,6 +15,8 @@ def fetch():
 
     t = time.time()
     snapshot_download("Qwen/Qwen3-30B-A3B", revision="ad44e777bcd18fa416d9da3bd8f70d33ebb85d39", local_dir="/models/qwen3")
+    # the same model as NVFP4, calibrated by NVIDIA with ModelOpt
+    snapshot_download("nvidia/Qwen3-30B-A3B-NVFP4", revision="2538ded2a4edb247b4d2b4a8ba24e44bd4c017c3", local_dir="/models/qwen3-nvfp4")
     snapshot_download("Salesforce/wikitext", repo_type="dataset", allow_patterns="wikitext-2-raw-v1/test*", local_dir="/models/wikitext")
     snapshot_download("cais/mmlu", repo_type="dataset", allow_patterns="all/test*", local_dir="/models/mmlu")
     vol.commit()

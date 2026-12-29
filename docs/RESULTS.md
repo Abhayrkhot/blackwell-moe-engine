@@ -7,32 +7,33 @@ weights and tokens are random Gaussian.
 
 ## Summary
 
-- **Complete MoE block, 36 workloads:** NVFP4 is 0.92x to 2.54x the speed of this library's own tuned BF16
-  block, median 1.73x (0.91x to 2.78x, median 1.92x, when replayed as a CUDA graph). With a single
-  token there is no gain.
+- **NVFP4 against BF16, complete MoE block, 36 workloads:** 1.26x to 3.37x, median 2.12x, both from this library, as CUDA graphs.
 - **Against a per-expert PyTorch BF16 loop:** 8x to 69x. That loop is limited by launching many small
-  operations, so this mostly measures batching.
-- **Against FlashInfer 0.7.8's fused MoE operations (what vLLM uses):** in NVFP4, FlashInfer is faster. As CUDA graphs, this
-  block runs at 0.54x to 0.84x, median 0.76x the speed of FlashInfer's best backend (TensorRT-LLM kernels), and
-  at 0.59x to 1.53x, median 0.92x the speed of its CUTLASS backend. In BF16 the two are close (0.86x to 1.07x, median 0.95x).
+  operations, so this mostly measures batching. Measured before the fused output stages.
+- **Against FlashInfer 0.7.8's fused MoE operations, NVFP4:** 0.94x to 1.07x, median 1.02x from 2,048 tokens up, and
+  0.80x to 0.97x, median 0.86x below that, where FlashInfer is faster. This is against its best backend (TensorRT-LLM
+  kernels), as CUDA graphs. Over all sizes the median is 0.91x; before the fused output stages it was 0.76x. In BF16: 0.89x to 1.09x, median 0.96x.
+- **Inside vLLM 0.36, Qwen3-30B-A3B-NVFP4:** with this library as a plugin, prefill is 1.29x to 1.49x as fast as with vLLM's own kernels, but
+  decode only 0.72x to 0.84x. Perplexity is the same (8.86 against 8.88).
+- **Several B300s, each with its own tokens and a share of the experts:** 1.14x to 2.12x, median 1.54x on four GPUs and 1.36x to 2.65x, median 2.06x on eight, against one.
 - **Real model, Qwen3-30B-A3B:** perplexity 8.46 in BF16 and 8.64 in NVFP4 (+2.1%). One MoE block on 8,192 real tokens is
-  1.35x faster in NVFP4, less than on random data. The whole model gains 2% to 10%, because most of its time is
-  outside the MoE blocks.
-- **Against cuDNN's grouped matmul, NVFP4:** 0.98x to 1.00x on the smallest batches and 1.09x to 1.16x at 65,536 token
+  1.96x faster in NVFP4. The whole model gains 3% to 18%, because most of its time is outside the MoE blocks.
+- **NVIDIA's calibrated weights** give the same quality as plain rounding: perplexity 8.62 against 8.64, MMLU 76.9% against 77.1%.
+- **Against cuDNN's grouped matmul, NVFP4:** 0.98x to 1.00x on the smallest batches and 0.28x to 0.78x at 65,536 token
   rows. In BF16 cuDNN is faster in most cases (0.79x to 1.02x). An earlier version of this page was wrong here, see the
   correction below.
-- **Two B300s, experts split between them:** 0.83x to 1.38x, median 1.18x in NVFP4, 1.07x to 1.84x, median 1.41x in BF16.
-- **B200:** the same code runs there. As CUDA graphs, NVFP4 is 1.00x to 2.68x the speed of BF16, median 1.85x.
+- **B200 (measured before the fused output stages):** the same code runs there. As CUDA graphs, NVFP4 is 1.00x to 2.68x the speed of BF16, median 1.85x.
 - **Accuracy on random data:** 0.23 relative error of the block output in NVFP4 against BF16's 0.006. Random Gaussian
   weights are a hard case for 4 bits.
-- **Tests:** 803 passed on the B300 and 579 on the B200. Compute Sanitizer: no findings in this library's kernels.
+- **Tests:** 1313 passed on the B300. The last B200 run, 579 passed, was before the fused output stages. Compute Sanitizer: no findings in this library's kernels.
 
 ## Complete block
 
 Route, quantize, up/gate GEMM, SwiGLU, down GEMM, weighted sum. Both precisions use the same fused stages and were
 tuned on the same routing. Mean of two runs. Skewed routing: expert popularity falls like 1 / rank.
 
-![Block time](block.png)
+**These two tables are older than the rest of the page.** They were measured before SwiGLU and the final sum moved into the multiplies, which
+made the NVFP4 block up to 1.5x faster at 8,192 tokens. Current NVFP4 and BF16 times are in the FlashInfer table below.
 
 | experts | top-k | hidden | inner | tokens | routing | BF16 us | NVFP4 us | speedup | BF16 graph | NVFP4 graph | graph speedup | PyTorch loop us |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -88,29 +89,59 @@ Where the time goes (NVFP4, 64 experts, top-8, hidden 2048, inner 1024; each sta
 ## Real model
 
 Qwen3-30B-A3B (48 layers, 128 experts, top-8, hidden 2048, inner 768) with every MoE block replaced by this library's. The
-rest of the model is plain PyTorch in BF16 in both columns. NVFP4 weights are quantized directly from the BF16 checkpoint, with no calibration.
+rest of the model is plain PyTorch in BF16 in all columns. "NVFP4" rounds the BF16 weights directly. "NVIDIA"
+uses the expert weights of `nvidia/Qwen3-30B-A3B-NVFP4` as they are; the rest of the model and the token quantization are the same as in the NVFP4 column.
 
-|  | BF16 | NVFP4 |
-|---:|---:|---:|
-| perplexity, WikiText-2 test | 8.460 | 8.635 |
-| MMLU, zero-shot, 4,000 questions | 77.8% | 77.0% |
-| MoE block, layer 24, 8 real tokens, us | 100 | 68 |
-| MoE block, layer 24, 256 real tokens, us | 164 | 95 |
-| MoE block, layer 24, 8,192 real tokens, us | 690 | 510 |
-| whole model, prefill, tokens/s | 70,016 | 75,558 |
-| whole model, decode, batch 1, tokens/s | 105 | 107 |
-| whole model, decode, batch 32, tokens/s | 993 | 1,093 |
-| whole model, decode, batch 256, tokens/s | 1,544 | 1,585 |
+|  | BF16 | NVFP4 | NVIDIA |
+|---:|---:|---:|---:|
+| perplexity, WikiText-2 test | 8.460 | 8.636 | 8.619 |
+| MMLU, zero-shot, 4,000 questions | 77.8% | 77.1% | 76.9% |
+| MoE block, layer 24, 8 real tokens, us | 131 | 112 | 111 |
+| MoE block, layer 24, 256 real tokens, us | 195 | 135 | 135 |
+| MoE block, layer 24, 8,192 real tokens, us | 716 | 365 | 364 |
+| whole model, prefill, tokens/s | 69,740 | 82,178 | 82,199 |
+| whole model, decode, batch 1, tokens/s | 107 | 111 | 111 |
+| whole model, decode, batch 32, tokens/s | 1,000 | 1,110 | 1,109 |
+| whole model, decode, batch 256, tokens/s | 1,543 | 1,589 | 1,588 |
 
 - Perplexity: 296,960 tokens in windows of 2,048. On the first four windows a plain PyTorch loop over the experts gives
   9.148 and this library's BF16 block 9.151, so the block is wired up correctly.
-- MMLU: the same questions for both. 113 were right only in BF16 and 81 only in NVFP4 (z = 2.3), so the loss is small but
+- NVIDIA's weights are not closer to the BF16 weights than plain rounding: the relative error is 0.0948 against 0.0948. On MMLU,
+  93 questions were right only with plain rounding and 86 only with NVIDIA's weights, no significant difference. That checkpoint's
+  calibration went into activation scales, which this library does not need: it picks a scale per token at run time.
+- MMLU, BF16 against NVFP4: the same questions for both. 99 were right only in BF16 and 72 only in NVFP4 (z = 2.1), so the loss is small but
   probably real.
 - Routing in layer 24 is about as uneven as the skewed synthetic case: 6,798 of 8,192 tokens use the busiest expert.
 - The whole model gains little because the simple attention code around the block takes most of the time. These throughputs
   are not comparable with a serving engine's.
 
+## Inside vLLM
+
+vLLM 0.36.0 serving `nvidia/Qwen3-30B-A3B-NVFP4` on one B300. `bmoe/vllm_plugin.py` replaces the expert kernel of all 48 layers; loading, attention,
+scheduling, graph capture and sampling stay vLLM's. The baseline is vLLM's own choice, FlashInfer's TensorRT-LLM kernels, after its autotuner has run.
+
+|  | requests | vLLM's kernels | ours | ours vs vLLM's |
+|---:|---:|---:|---:|---:|
+| prefill, 512-token prompts, tokens/s | 1 | 7,595 | 9,908 | 1.30x |
+| prefill, 512-token prompts, tokens/s | 32 | 115,658 | 148,756 | 1.29x |
+| prefill, 512-token prompts, tokens/s | 256 | 115,593 | 171,708 | 1.49x |
+| decode, tokens/s | 1 | 404 | 292 | 0.72x |
+| decode, tokens/s | 32 | 6,402 | 5,319 | 0.83x |
+| decode, tokens/s | 256 | 31,193 | 26,114 | 0.84x |
+| decode step, ms | 1 | 2.4744 | 3.4193 | 0.72x |
+| decode step, ms | 32 | 4.9983 | 6.0167 | 0.83x |
+| decode step, ms | 256 | 8.207 | 9.8031 | 0.84x |
+
+- Quality: perplexity on WikiText-2 is 8.880 with vLLM's kernels and 8.858 with ours. The first greedy token agrees on 94% of 64 prompts; after that
+  answers drift apart, as the two round tokens differently.
+- Decode is slower by 20 us per layer at one request. The FlashInfer benchmark below explains about a third of that. The rest is unexplained; one guess is that
+  larger kernels must be fetched again after the attention kernels ran.
+- Prefill ran eagerly, where this library's shorter host time helps. torch.compile was off in both. The two runs were on different machines of the same
+  type, once each, so small differences mean little.
+
 ## Against FlashInfer
+
+![Block time](block.png)
 
 FlashInfer 0.7.8, both of its NVFP4 backends, tuned by its own autotuner at exactly these batch sizes, on the same tokens, routing and
 weights, in the same process. It is given the ideal activation scales for each batch and not charged for finding them; this
@@ -119,46 +150,46 @@ are the best FlashInfer time over ours, so below 1.00x FlashInfer is faster.
 
 | precision | experts | hidden | inner | tokens | FlashInfer CUTLASS us | FlashInfer TensorRT-LLM us | ours us | ratio, graph | ratio, eager |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| NVFP4 | 128 | 2048 | 768 | 1 | 43 | 35 | 51 | 0.68x | 1.12x |
-| NVFP4 | 128 | 2048 | 768 | 8 | 66 | 61 | 84 | 0.73x | 1.04x |
-| NVFP4 | 128 | 2048 | 768 | 64 | 106 | 92 | 117 | 0.79x | 1.04x |
-| NVFP4 | 128 | 2048 | 768 | 512 | 133 | 102 | 129 | 0.79x | 1.14x |
-| NVFP4 | 128 | 2048 | 768 | 2048 | 240 | 141 | 188 | 0.75x | 1.38x |
-| NVFP4 | 128 | 2048 | 768 | 8192 | 725 | 319 | 490 | 0.65x | 0.94x |
-| BF16 | 128 | 2048 | 768 | 1 | 49 |  | 53 | 0.92x | 1.18x |
-| BF16 | 128 | 2048 | 768 | 8 | 113 |  | 119 | 0.95x | 1.07x |
-| BF16 | 128 | 2048 | 768 | 64 | 217 |  | 231 | 0.94x | 1.08x |
-| BF16 | 128 | 2048 | 768 | 512 | 240 |  | 250 | 0.96x | 1.06x |
-| BF16 | 128 | 2048 | 768 | 2048 | 332 |  | 328 | 1.01x | 1.15x |
-| BF16 | 128 | 2048 | 768 | 8192 | 801 |  | 752 | 1.07x | 1.02x |
-| NVFP4 | 64 | 2048 | 1024 | 1 | 41 | 35 | 51 | 0.68x | 1.09x |
-| NVFP4 | 64 | 2048 | 1024 | 8 | 66 | 59 | 76 | 0.78x | 1.07x |
-| NVFP4 | 64 | 2048 | 1024 | 64 | 82 | 74 | 96 | 0.77x | 1.04x |
-| NVFP4 | 64 | 2048 | 1024 | 512 | 115 | 86 | 106 | 0.81x | 1.22x |
-| NVFP4 | 64 | 2048 | 1024 | 2048 | 236 | 141 | 193 | 0.73x | 1.32x |
-| NVFP4 | 64 | 2048 | 1024 | 8192 | 770 | 340 | 506 | 0.67x | 0.96x |
-| BF16 | 64 | 2048 | 1024 | 1 | 51 |  | 59 | 0.86x | 1.09x |
-| BF16 | 64 | 2048 | 1024 | 8 | 119 |  | 127 | 0.93x | 1.05x |
-| BF16 | 64 | 2048 | 1024 | 64 | 160 |  | 174 | 0.92x | 1.05x |
-| BF16 | 64 | 2048 | 1024 | 512 | 195 |  | 188 | 1.03x | 1.11x |
-| BF16 | 64 | 2048 | 1024 | 2048 | 297 |  | 289 | 1.03x | 1.14x |
-| BF16 | 64 | 2048 | 1024 | 8192 | 885 |  | 979 | 0.90x | 1.00x |
-| NVFP4 | 32 | 4096 | 2048 | 1 | 45 | 41 | 76 | 0.54x | 0.88x |
-| NVFP4 | 32 | 4096 | 2048 | 8 | 85 | 82 | 100 | 0.82x | 1.03x |
-| NVFP4 | 32 | 4096 | 2048 | 64 | 115 | 109 | 143 | 0.76x | 0.92x |
-| NVFP4 | 32 | 4096 | 2048 | 512 | 147 | 121 | 152 | 0.80x | 1.09x |
-| NVFP4 | 32 | 4096 | 2048 | 2048 | 272 | 206 | 244 | 0.84x | 1.17x |
-| NVFP4 | 32 | 4096 | 2048 | 8192 | 756 | 493 | 625 | 0.79x | 0.96x |
-| BF16 | 32 | 4096 | 2048 | 1 | 72 |  | 80 | 0.90x | 1.09x |
-| BF16 | 32 | 4096 | 2048 | 8 | 182 |  | 192 | 0.95x | 1.04x |
-| BF16 | 32 | 4096 | 2048 | 64 | 276 |  | 291 | 0.95x | 1.02x |
-| BF16 | 32 | 4096 | 2048 | 512 | 307 |  | 322 | 0.96x | 1.02x |
-| BF16 | 32 | 4096 | 2048 | 2048 | 489 |  | 528 | 0.93x | 0.95x |
-| BF16 | 32 | 4096 | 2048 | 8192 | 1368 |  | 1458 | 0.94x | 0.89x |
+| NVFP4 | 128 | 2048 | 768 | 1 | 45 | 33 | 39 | 0.84x | 1.40x |
+| NVFP4 | 128 | 2048 | 768 | 8 | 66 | 55 | 63 | 0.87x | 1.24x |
+| NVFP4 | 128 | 2048 | 768 | 64 | 107 | 92 | 104 | 0.88x | 1.13x |
+| NVFP4 | 128 | 2048 | 768 | 512 | 135 | 106 | 125 | 0.85x | 1.25x |
+| NVFP4 | 128 | 2048 | 768 | 2048 | 238 | 141 | 150 | 0.94x | 1.49x |
+| NVFP4 | 128 | 2048 | 768 | 8192 | 721 | 317 | 328 | 0.97x | 1.17x |
+| BF16 | 128 | 2048 | 768 | 1 | 49 |  | 49 | 1.00x | 1.28x |
+| BF16 | 128 | 2048 | 768 | 8 | 113 |  | 117 | 0.96x | 1.07x |
+| BF16 | 128 | 2048 | 768 | 64 | 217 |  | 231 | 0.94x | 0.99x |
+| BF16 | 128 | 2048 | 768 | 512 | 240 |  | 268 | 0.89x | 0.96x |
+| BF16 | 128 | 2048 | 768 | 2048 | 332 |  | 324 | 1.02x | 1.06x |
+| BF16 | 128 | 2048 | 768 | 8192 | 834 |  | 793 | 1.05x | 1.07x |
+| NVFP4 | 64 | 2048 | 1024 | 1 | 43 | 35 | 41 | 0.85x | 1.30x |
+| NVFP4 | 64 | 2048 | 1024 | 8 | 66 | 55 | 66 | 0.84x | 1.25x |
+| NVFP4 | 64 | 2048 | 1024 | 64 | 82 | 76 | 82 | 0.93x | 1.19x |
+| NVFP4 | 64 | 2048 | 1024 | 512 | 117 | 86 | 98 | 0.88x | 1.39x |
+| NVFP4 | 64 | 2048 | 1024 | 2048 | 233 | 141 | 139 | 1.01x | 1.59x |
+| NVFP4 | 64 | 2048 | 1024 | 8192 | 750 | 338 | 336 | 1.01x | 1.21x |
+| BF16 | 64 | 2048 | 1024 | 1 | 53 |  | 55 | 0.96x | 1.17x |
+| BF16 | 64 | 2048 | 1024 | 8 | 117 |  | 125 | 0.93x | 1.06x |
+| BF16 | 64 | 2048 | 1024 | 64 | 162 |  | 172 | 0.94x | 1.02x |
+| BF16 | 64 | 2048 | 1024 | 512 | 197 |  | 201 | 0.98x | 1.04x |
+| BF16 | 64 | 2048 | 1024 | 2048 | 313 |  | 295 | 1.06x | 1.10x |
+| BF16 | 64 | 2048 | 1024 | 8192 | 911 |  | 877 | 1.04x | 1.10x |
+| NVFP4 | 32 | 4096 | 2048 | 1 | 45 | 39 | 47 | 0.83x | 1.20x |
+| NVFP4 | 32 | 4096 | 2048 | 8 | 86 | 78 | 92 | 0.84x | 1.06x |
+| NVFP4 | 32 | 4096 | 2048 | 64 | 117 | 113 | 121 | 0.93x | 1.07x |
+| NVFP4 | 32 | 4096 | 2048 | 512 | 147 | 125 | 129 | 0.97x | 1.29x |
+| NVFP4 | 32 | 4096 | 2048 | 2048 | 272 | 203 | 195 | 1.04x | 1.44x |
+| NVFP4 | 32 | 4096 | 2048 | 8192 | 750 | 492 | 471 | 1.04x | 1.19x |
+| BF16 | 32 | 4096 | 2048 | 1 | 70 |  | 76 | 0.92x | 1.13x |
+| BF16 | 32 | 4096 | 2048 | 8 | 186 |  | 195 | 0.96x | 1.04x |
+| BF16 | 32 | 4096 | 2048 | 64 | 279 |  | 295 | 0.94x | 1.00x |
+| BF16 | 32 | 4096 | 2048 | 512 | 313 |  | 326 | 0.96x | 1.00x |
+| BF16 | 32 | 4096 | 2048 | 2048 | 526 |  | 553 | 0.95x | 0.97x |
+| BF16 | 32 | 4096 | 2048 | 8192 | 1659 |  | 1573 | 1.05x | 1.07x |
 
-Times are CUDA graph replays. Called eagerly from Python, the NVFP4 ratio is 0.88x to 1.42x, median 1.04x. That is not a
-kernel advantage: submitting one call takes FlashInfer's TensorRT-LLM path 231 us of host time, its CUTLASS path 106 us and
-this library 102 us. A serving engine that captures graphs sees the graph column.
+Times are CUDA graph replays. Called eagerly from Python, the NVFP4 ratio is 1.05x to 1.59x, median 1.25x. That is not a
+kernel advantage: submitting one call takes FlashInfer's TensorRT-LLM path 145 us of host time, its CUTLASS path 68 us and
+this library 59 us. A serving engine that captures graphs sees the graph column.
 
 ## GEMM only, against cuDNN
 
@@ -240,41 +271,44 @@ Warm cache (no flush between calls), 64 experts, N 2048, even routing:
 | BF16 | 65536 | 2048 | 353.1 | 362.0 | 0.98x |
 | BF16 | 65536 | 4096 | 687.8 | 771.4 | 0.89x |
 
-## Two GPUs
+## Several GPUs
 
-Each B300 holds half of the experts; NCCL sums the two outputs. Every GPU gets all tokens. 128 experts, even routing. The
-sum and the per-token work that every GPU repeats limit the gain. In NVFP4 the smaller shape gains nothing below 8,192 tokens.
+`bmoe/parallel.py`: every B300 has its own tokens and an equal share of the experts, NVFP4, 128 experts, even routing. `tokens` counts all GPUs
+together. Three ways to move the data, all checked against one GPU's answer:
 
-| precision | top-k | hidden | inner | tokens | one GPU us | two GPUs us | speedup | sum alone us |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| NVFP4 | 8 | 2048 | 768 | 8 | 108 | 130 | 0.83x | 14 |
-| NVFP4 | 8 | 2048 | 768 | 64 | 154 | 153 | 1.01x | 18 |
-| NVFP4 | 8 | 2048 | 768 | 512 | 156 | 167 | 0.93x | 27 |
-| NVFP4 | 8 | 2048 | 768 | 2048 | 197 | 208 | 0.95x | 50 |
-| NVFP4 | 8 | 2048 | 768 | 8192 | 496 | 432 | 1.15x | 87 |
-| NVFP4 | 8 | 2048 | 768 | 32768 | 1633 | 1341 | 1.22x | 293 |
-| BF16 | 8 | 2048 | 768 | 8 | 140 | 131 | 1.07x | 15 |
-| BF16 | 8 | 2048 | 768 | 64 | 269 | 198 | 1.36x | 17 |
-| BF16 | 8 | 2048 | 768 | 512 | 287 | 215 | 1.33x | 28 |
-| BF16 | 8 | 2048 | 768 | 2048 | 335 | 265 | 1.26x | 54 |
-| BF16 | 8 | 2048 | 768 | 8192 | 865 | 592 | 1.46x | 98 |
-| BF16 | 8 | 2048 | 768 | 32768 | 2339 | 2004 | 1.17x | 314 |
-| NVFP4 | 4 | 2880 | 2880 | 8 | 171 | 168 | 1.02x | 20 |
-| NVFP4 | 4 | 2880 | 2880 | 64 | 361 | 263 | 1.37x | 17 |
-| NVFP4 | 4 | 2880 | 2880 | 512 | 406 | 294 | 1.38x | 36 |
-| NVFP4 | 4 | 2880 | 2880 | 2048 | 462 | 350 | 1.32x | 54 |
-| NVFP4 | 4 | 2880 | 2880 | 8192 | 878 | 679 | 1.29x | 117 |
-| NVFP4 | 4 | 2880 | 2880 | 32768 | 2677 | 1985 | 1.35x | 384 |
-| BF16 | 4 | 2880 | 2880 | 8 | 302 | 257 | 1.18x | 15 |
-| BF16 | 4 | 2880 | 2880 | 64 | 917 | 533 | 1.72x | 18 |
-| BF16 | 4 | 2880 | 2880 | 512 | 1054 | 608 | 1.73x | 35 |
-| BF16 | 4 | 2880 | 2880 | 2048 | 1152 | 676 | 1.71x | 60 |
-| BF16 | 4 | 2880 | 2880 | 8192 | 1978 | 1325 | 1.49x | 154 |
-| BF16 | 4 | 2880 | 2880 | 32768 | 6616 | 3590 | 1.84x | 499 |
+- **direct**: kernels store each token straight into the memory of the GPUs that own one of its experts, and partial sums the same way back. The GPUs
+  signal each other through flags in GPU memory. Nothing waits for the host, so the whole exchange fits in a CUDA graph.
+- **NCCL all-to-all**: sends exactly the rows needed too, but the host has to learn the counts first.
+- **NCCL gather**: every GPU gets every token (all-gather), sums come back by reduce-scatter.
+
+| GPUs | top-k | hidden | inner | tokens | GPUs per token | one GPU, graph us | direct, graph us | speedup | one GPU us | direct us | NCCL gather us | NCCL all-to-all us |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 8 | 2048 | 768 | 512 | 3.6 | 123 | 102 | 1.20x | 162 | 226 | 512 | 922 |
+| 4 | 8 | 2048 | 768 | 2048 | 3.6 | 150 | 131 | 1.14x | 204 | 276 | 704 | 1426 |
+| 4 | 8 | 2048 | 768 | 8192 | 3.6 | 324 | 270 | 1.20x | 364 | 327 | 468 | 884 |
+| 4 | 8 | 2048 | 768 | 32768 | 3.6 | 1079 | 870 | 1.24x | 1109 | 902 | 853 | 1541 |
+| 4 | 4 | 2880 | 2880 | 512 | 2.7 | 352 | 166 | 2.12x | 403 | 283 | 412 | 793 |
+| 4 | 4 | 2880 | 2880 | 2048 | 2.8 | 371 | 191 | 1.95x | 424 | 292 | 447 | 807 |
+| 4 | 4 | 2880 | 2880 | 8192 | 2.8 | 674 | 367 | 1.84x | 704 | 428 | 567 | 975 |
+| 4 | 4 | 2880 | 2880 | 32768 | 2.7 | 1993 | 1071 | 1.86x | 1940 | 1095 | 1181 | 1783 |
+| 8 | 8 | 2048 | 768 | 512 | 5.3 | 123 | 88 | 1.40x | 157 | 293 | 395 | 851 |
+| 8 | 8 | 2048 | 768 | 2048 | 5.3 | 145 | 107 | 1.36x | 193 | 293 | 437 | 872 |
+| 8 | 8 | 2048 | 768 | 8192 | 5.3 | 324 | 223 | 1.45x | 359 | 313 | 515 | 890 |
+| 8 | 8 | 2048 | 768 | 32768 | 5.3 | 1077 | 690 | 1.56x | 1105 | 726 | 741 | 1264 |
+| 8 | 4 | 2880 | 2880 | 512 | 3.3 | 352 | 133 | 2.65x | 398 | 294 | 402 | 835 |
+| 8 | 4 | 2880 | 2880 | 2048 | 3.3 | 371 | 144 | 2.57x | 424 | 303 | 429 | 839 |
+| 8 | 4 | 2880 | 2880 | 8192 | 3.3 | 676 | 262 | 2.58x | 718 | 368 | 535 | 898 |
+| 8 | 4 | 2880 | 2880 | 32768 | 3.3 | 1880 | 718 | 2.62x | 1877 | 775 | 990 | 1268 |
+
+- Called eagerly, direct is 0.95x to 2.55x, median 1.42x as fast as NCCL gather, and 1.63x to 5.16x, median 2.77x as fast as NCCL all-to-all. NCCL was not measured inside graphs.
+- With 8 experts per token, a token needs 3.6 of four GPUs or 5.3 of eight, so all-to-all saves little traffic. With 4 it needs 2.7 or 3.3.
+- Scaling is far from linear. On eight GPUs at 32,768 tokens the multiplies alone take 282 of 726 us (top-8) and 375 of 775 us (top-4),
+  called eagerly; the rest is moving, sorting and adding data.
+- An earlier version, where every GPU gets all tokens, reached a median of 1.18x on two GPUs.
 
 ## B200
 
-Same source, same tests, other kernels: the B300-only NVFP4 instructions do not exist there. The NVFP4 block takes 0.80x to
+Measured before the fused output stages, and not repeated since. Same source, same tests, other kernels: the B300-only NVFP4 instructions do not exist there. The NVFP4 block takes 0.80x to
 1.17x the time it takes on a B300, median 1.05x. Times are CUDA graph replays, because the two machines have
 different host CPUs. One run; even routing shown.
 
@@ -302,7 +336,7 @@ different host CPUs. One run; even routing shown.
 ## Memory and synchronization checks
 
 Compute Sanitizer on the B300, with `memcheck`, `synccheck` and `racecheck`, over every NVFP4 and BF16 kernel, the row kernels and the
-complete block: no findings. Each tool was first shown to catch a bug planted for it. `memcheck` cannot see writes made
+complete block, with each of the fused output stages: no findings. Each tool was first shown to catch a bug planted for it. `memcheck` cannot see writes made
 through TMA, so for those kernels a test puts guard rows around the output instead.
 
 ## Autotuner

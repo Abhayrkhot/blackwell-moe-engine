@@ -18,7 +18,7 @@ def stage(name, S, K):
     sf = torch.empty((S + 254) // 128 * 128 * K // 16, device="cuda", dtype=torch.uint8)
     out = torch.empty(S, K, device="cuda", dtype=torch.bfloat16)
     return timed({
-        "gather_quantize": lambda: _C.gather_quantize(x, rows, sfr, q, sf, post, 1, None),
+        "gather_quantize": lambda: _C.gather_quantize(x, rows, sfr, q, sf, post, 1, None, False, None, None, None, -1, None, None, None),
         "swiglu_quantize": lambda: _C.swiglu_quantize(gu, one, one, sfr, q, sf, post, 1, None, False),
         "gather_bf16": lambda: _C.gather_bf16(x, rows, out, None),
         "swiglu_bf16": lambda: _C.swiglu_bf16(gu, out, None, False),

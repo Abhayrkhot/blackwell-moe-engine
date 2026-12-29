@@ -7,8 +7,8 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LEDGER = ROOT / "state/ledger.json"
-CAP = 12.75                 # USD for this project; about $13.14 of credit was left when it started
-GPU = {"B300": 0.002497, "B200": 0.002081}  # USD per second, modal.com/pricing 2026-12-29
+CAP = 8.00                  # USD for this ledger; the workspace had $8.45 of credit left when it started (2026-12-29)
+GPU = {"B300": 0.002497, "B200": 0.002081, "A10": 0.000306}  # USD per second, modal.com/pricing 2026-12-29
 CPU, MEM = 0.0000131, 0.00000222  # per core-second, per GiB-second
 CORES, GIB = 4, 32
 START_S = 30                # assumed billed container start and idle time per run

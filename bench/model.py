@@ -1,4 +1,4 @@
-"""Qwen3-30B-A3B with this library's MoE block: perplexity, MMLU, and speed, in BF16 and in NVFP4."""
+"""Qwen3-30B-A3B with this library's MoE block: perplexity, MMLU, and speed, in BF16, in NVFP4, and in NVIDIA's calibrated NVFP4."""
 
 import functools
 import math
@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 
+from bench import calibrated
 from bench.common import Rows, timed
 from bench.qwen3 import Qwen3
 from bmoe import tune
@@ -141,6 +142,10 @@ def block(mode, T):
 
 
 if __name__ == "__main__":
+    model()
+    errors = calibrated.add(model())
+    MODES["calibrated"] = "calibrated"
+    R.run(dict(what="weights"), lambda: errors)
     R.run(dict(what="ppl", mode="pytorch loop", windows=4), lambda: perplexity("loop", 4))
     for mode in MODES:
         R.run(dict(what="ppl", mode=mode, windows=4), lambda: perplexity(mode, 4))

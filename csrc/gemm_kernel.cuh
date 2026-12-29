@@ -4,6 +4,7 @@
 #pragma once
 #include <stdexcept>
 #include "gemm.h"
+#include "pdl.h"
 
 #include "cutlass/cutlass.h"
 #include "cutlass/arch/grid_dependency_control.h"
@@ -20,6 +21,7 @@
 #include "cutlass/gemm/group_array_problem_shape.hpp"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
+#include "epilogues.cuh"
 
 // Two orientations of the same product:
 //   normal   D[rows, N] = tokens (M side) x weights (N side)
@@ -100,11 +102,12 @@ struct Arrays {
   LSF *la, *lb;
 };
 
-template <class SfConfig, bool Fp4, bool Swap, class Arr, class SA, class SB, class SD>
+template <class SfConfig, bool Fp4, bool Swap, bool Glu, class Arr, class SA, class SB, class SD>
 __global__ void prep_kernel(Arr o, int E, int N, int K, int Npad, const int* off, const int* poff,
                             const char* a, const char* asf, const char* w, const char* wsf, char* d,
                             const float* alpha, SA sa, SB sb, SD sd) {
   cutlass::arch::launch_dependent_grids();  // a dependent GEMM may begin its setup; it waits before reading
+  cutlass::arch::wait_on_dependent_grids();
   int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= E) return;
   const long r0 = off[e];
@@ -115,7 +118,7 @@ __global__ void prep_kernel(Arr o, int E, int N, int K, int Npad, const int* off
   o.shape[e] = Swap ? cute::make_shape(N, M, K) : cute::make_shape(M, N, K);
   o.pa[e] = Swap ? wts : tok;
   o.pb[e] = Swap ? tok : wts;
-  o.pd[e] = d + r0 * N * 2;
+  o.pd[e] = d + (Glu ? r0 * N / 4 : r0 * N * 2);
   o.palpha[e] = alpha + e;
   o.sa[e] = sa;
   o.sb[e] = sb;
@@ -136,8 +139,10 @@ struct NoSf {
 };
 
 // TmaOut: outputs go through shared memory and the TMA engine instead of straight from registers.
-template <class T, bool TwoSm, bool TmaOut = false>
+// O: what the output stage does with the product, see epilogues.cuh.
+template <class T, bool TwoSm, bool TmaOut = false, Out O = Out::Product>
 struct Kernel final : GemmKernelBase {
+  static constexpr bool Glu = O == Out::Glu;
   using Problem = cutlass::gemm::GroupProblemShape<cute::Shape<int, int, int>>;
   using Shape3 = typename Problem::UnderlyingProblemShape;
   using ElemD = cutlass::bfloat16_t;
@@ -156,10 +161,17 @@ struct Kernel final : GemmKernelBase {
   using ElemC = std::conditional_t<TmaOut, void, ElemD>;  // there is no input to add; void drops its buffers
   // Named explicitly: with the default, CUTLASS sends BF16 through an older output path without 32-byte stores.
   using Fusion = cutlass::epilogue::fusion::LinearCombination<ElemD, float, ElemC, float>;
-  using Epi = typename cutlass::epilogue::collective::CollectiveBuilder<
+  using PlainEpi = typename cutlass::epilogue::collective::CollectiveBuilder<
       typename T::Arch, typename T::OpClass, typename T::Tile, Cluster,
       cutlass::epilogue::collective::EpilogueTileAuto, float, float, ElemC, LayoutD*, kAlignOut, ElemD, LayoutD*, kAlignOut,
       EpiSched, Fusion>::CollectiveOp;
+  template <class E, Out>
+  struct EpiOf { using type = E; };
+  template <class E>
+  struct EpiOf<E, Out::Glu> { using type = RowEpilogue<E, GluOp>; };
+  template <class E>
+  struct EpiOf<E, Out::Sum> { using type = RowEpilogue<E, SumOp>; };
+  using Epi = typename EpiOf<PlainEpi, O>::type;
   using Main = typename cutlass::gemm::collective::CollectiveBuilder<
       typename T::Arch, typename T::OpClass, typename T::InA, RowMajor*, T::kAlignIn, typename T::InB, ColMajor*,
       T::kAlignIn, float, typename T::Tile, Cluster,
@@ -183,6 +195,7 @@ struct Kernel final : GemmKernelBase {
   explicit Kernel(std::string n) : nm(std::move(n)) {}
   std::string name() const override { return nm; }
   bool fp4() const override { return T::kFp4; }
+  Out output() const override { return O; }
   int sm() const override { return T::kSm; }
   int sms_per_tile() const override { return TwoSm ? 2 : 1; }
   int stages() const override { return Gemm::kStages; }
@@ -235,18 +248,22 @@ struct Kernel final : GemmKernelBase {
     auto cb = (const E_**)r.pb;
     auto cd = (ElemD**)r.pd;
     auto cc = (const ElemC**)r.pd;
+    typename Epi::Arguments epi{};
+    epi.thread = fus, epi.ptr_C = cc, epi.dC = r.sd, epi.ptr_D = cd, epi.dD = r.sd;
+    if constexpr (O != Out::Product)
+      epi.x = {g.alpha, g.offsets, g.pad_offsets, g.row_in, g.row_out, (uint8_t*)g.out_sf, g.token, (uint32_t*)g.out};
     if constexpr (T::kFp4) {
       return {cutlass::gemm::GemmUniversalMode::kGrouped,
               {g.E, r.shape, nullptr},
               {ca, r.sa, cb, r.sb, (const SF**)r.psa, r.la, (const SF**)r.psb, r.lb},
-              {fus, cc, r.sd, cd, r.sd},
+              epi,
               hw,
               sched};
     } else {
       return {cutlass::gemm::GemmUniversalMode::kGrouped,
               {g.E, r.shape, nullptr},
               {ca, r.sa, cb, r.sb},
-              {fus, cc, r.sd, cd, r.sd},
+              epi,
               hw,
               sched};
     }
@@ -267,10 +284,9 @@ struct Kernel final : GemmKernelBase {
     SB sb = cutlass::make_cute_packed_stride(SB{}, {g.N, g.K, 1});
     SD sd = cutlass::make_cute_packed_stride(SD{}, {g.N, g.N, 1});
     if (g.part != Part::Multiply) {
-      prep_kernel<SfCfg, T::kFp4, T::kSwap><<<(g.E + 127) / 128, 128, 0, st>>>(
+      launch(prep_kernel<SfCfg, T::kFp4, T::kSwap, Glu, Arr, SA, SB, SD>, (g.E + 127) / 128, 128, st, g.pdl && g.part == Part::Prepare,
         r, g.E, g.N, g.K, (g.N + 127) / 128 * 128, g.offsets, g.pad_offsets, (const char*)g.a, (const char*)g.a_sf,
         (const char*)g.w, (const char*)g.w_sf, (char*)g.out, g.alpha, sa, sb, sd);
-      cuda_ok(cudaGetLastError(), "prep kernel");
     }
     // Whichever call comes first on a workspace sets the kernel up, including Prepare: Multiply then relies on it.
     // With reuse_init the TMA descriptor templates already in the workspace are kept.

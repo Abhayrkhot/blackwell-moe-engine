@@ -34,8 +34,9 @@ def load(kernel):
         from tests.test_kernels import batch, weights
 
         w = weights(8, 256, 128)
+        how = {"block-bf16": "auto-bf16", "block-fp4": "auto"}.get(kernel) or tuple(f"fp4_{o}_{kernel[6:]}" for o in ("glu", "sum"))
         for T in (3, 200):
-            MoEEngine(*w, "auto-bf16" if kernel.endswith("bf16") else "auto", overlap=True)(*batch(T, 8, 2, 256))
+            MoEEngine(*w, how, overlap=True)(*batch(T, 8, 2, 256))
     else:
         correct(kernel, EDGES, 256, 256)
         correct(kernel, EDGES, 256, 256, pdl=True)
@@ -73,7 +74,10 @@ if __name__ == "__main__":
     R = Rows()
     todo = [(t, f"planted-{t}") for t in TOOLS]
     todo += [("memcheck", f"overrun:{k}") for k in bmoe.kernels() if "1sm_n256" in k]
+    fused = [k.replace("fp4_glu_", "block-") for k in bmoe.glu_kernels()]  # the whole block, with SwiGLU and sums in the multiplies
     if "--controls" not in sys.argv:
+        todo += [(t, k) for t in TOOLS for k in fused]
+    if "--controls" not in sys.argv and "--fused" not in sys.argv:
         todo += [(t, k) for t in TOOLS for k in [*bmoe.kernels(), "block-fp4", "block-bf16"]]
     todo = [x for x in todo if json.dumps([dict(tool=x[0], kernel=x[1]), BUILD]) not in R.done]
     with ThreadPoolExecutor(8) as pool:  # separate processes; most of the time is start-up on the host

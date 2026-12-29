@@ -4,7 +4,7 @@ import torch
 
 import bmoe
 
-E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
+E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32)
 
 
 def ue4m3_table():
@@ -13,10 +13,15 @@ def ue4m3_table():
     return torch.where(e > 0, (8 + m) * 2.0 ** (e - 10).float(), m * 2.0**-9)
 
 
+def values(q):
+    """[..., K / 2] bytes -> [..., K] values, the low half of each byte first."""
+    q = q.long()
+    return E2M1.to(q.device)[torch.stack([q & 15, q >> 4], -1).flatten(-2)]
+
+
 def decode(q, sf, rows, K):
     """Packed values and tiled scales -> FP32 (still multiplied by the global scale)."""
-    q = q.reshape(-1, K // 2).long()
-    v = E2M1.to(q.device)[torch.stack([q & 15, q >> 4], -1).reshape(-1, K)]
+    v = values(q.reshape(-1, K // 2))
     s = ue4m3_table().to(q.device)[sf[bmoe.scale_index(rows, K // 16)].long()]
     return v * s.repeat_interleave(16, 1)
 
@@ -40,3 +45,13 @@ def nearest_even(x, grid):
     off = 1 if grid[0] > 0 else 0
     pick_hi = (dh < dl) | ((dh == dl) & ((hi + off) % 2 == 0))
     return torch.where(pick_hi, grid[hi], grid[lo])
+
+
+def swiglu_nvfp4(gu, row_out, sf_rows, out, out_sf):
+    """gu [rows, 2I], interleaved 16 gate and 16 up values at a time -> silu(gate) * up as NVFP4 in out and out_sf."""
+    v = gu.float().unflatten(1, (-1, 2, 16))
+    h = (torch.nn.functional.silu(v[:, :, 0]) * v[:, :, 1]).flatten(1)
+    row = torch.arange(len(h), device=h.device, dtype=torch.int32)
+    if len(h):
+        bmoe._C.quantize(h.contiguous(), sf_rows, row_out[: len(h)].contiguous(), row, out, out_sf, None)
+    return h

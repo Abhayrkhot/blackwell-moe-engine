@@ -21,15 +21,19 @@ import bmoe
 
 PATH = pathlib.Path(os.environ.get("BMOE_TUNE_CACHE", "~/.cache/bmoe/tune.json")).expanduser()
 KERNELS = {
-    "fp4": ["fp4_k256_1sm_n192", "fp4_k256_1sm_n256", "fp4_1sm_n256", "fp4_1sm_n192", "fp4_2sm_n256", "fp4_swap2sm_n128", "fp4_tma1sm_n256", "fp4_tma2sm_n256"],
-    "fp4_b200": ["fp4_k256_1sm_n192", "fp4_k256_1sm_n256", "fp4_k256_2sm_n256", "fp4_k256_tma2sm_n256"],
+    "fp4": ["fp4_k256_1sm_n128", "fp4_k256_1sm_n192", "fp4_k256_1sm_n256", "fp4_1sm_n256", "fp4_1sm_n192", "fp4_2sm_n256", "fp4_swap2sm_n128", "fp4_tma1sm_n256", "fp4_tma2sm_n256"],
+    "fp4_b200": ["fp4_k256_1sm_n128", "fp4_k256_1sm_n192", "fp4_k256_1sm_n256", "fp4_k256_2sm_n256", "fp4_k256_tma2sm_n256"],
+    "fp4_glu": ["fp4_glu_k256_1sm_n128", "fp4_glu_k256_1sm_n256", "fp4_glu_1sm_n256", "fp4_glu_2sm_n256"],
+    "fp4_glu_b200": ["fp4_glu_k256_1sm_n128", "fp4_glu_k256_1sm_n256", "fp4_glu_k256_2sm_n256"],
+    "fp4_sum": ["fp4_sum_k256_1sm_n128", "fp4_sum_k256_1sm_n256", "fp4_sum_1sm_n256", "fp4_sum_2sm_n256"],
+    "fp4_sum_b200": ["fp4_sum_k256_1sm_n128", "fp4_sum_k256_1sm_n256", "fp4_sum_k256_2sm_n256"],
     "bf16": ["bf16_swap1sm_n64", "bf16_swap2sm_n64", "bf16_tma1sm_n128", "bf16_tma1sm_n256", "bf16_tma2sm_n256"],
 }
 _cache = None
 
 
 def _set(precision):
-    return "fp4_b200" if precision == "fp4" and bmoe.arch() == 100 else precision  # no "ultra" kernels there
+    return precision + "_b200" if precision.startswith("fp4") and bmoe.arch() == 100 else precision  # no "ultra" kernels there
 
 
 def candidates(precision):
@@ -41,6 +45,9 @@ def default(precision, E, S, K):
     """Rule of thumb from the B300 measurements, used until a workload has been tuned."""
     if precision == "bf16":
         return dict(kernel="bf16_swap2sm_n64" if S <= 128 * E else "bf16_tma2sm_n256")
+    if precision in ("fp4_glu", "fp4_sum"):
+        big = precision + ("_k256_2sm_n256" if _set(precision).endswith("b200") else "_2sm_n256")
+        return dict(kernel=precision + "_k256_1sm_n256") if S < 256 * E else dict(kernel=big, cluster=(2, 2))
     if _set(precision) == "fp4_b200":  # not measured in detail: tune() is worth running on a B200
         return dict(kernel="fp4_k256_1sm_n256" if S < 256 * E else "fp4_k256_2sm_n256")
     if S <= 64 * E:
@@ -67,11 +74,15 @@ def reload():
     _cache = json.loads(PATH.read_text()) if PATH.exists() else {}
 
 
-def lookup(precision, E, S, N, K):
-    """Tuned options for grouped_gemm, or the rule of thumb. No GPU work."""
+def cached(precision, E, S, N, K):
     if _cache is None:
         reload()
-    r = _cache.get(_key(precision, E, S, N, K))
+    return _cache.get(_key(precision, E, S, N, K))
+
+
+def lookup(precision, E, S, N, K):
+    """Tuned options for grouped_gemm, or the rule of thumb. No GPU work."""
+    r = cached(precision, E, S, N, K)
     return dict(r["config"], cluster=tuple(r["config"]["cluster"])) if r else default(precision, E, S, K)
 
 
@@ -91,19 +102,31 @@ def gemm_timer(precision, counts, N, K):
     a = torch.randn(T, K, device=dev, dtype=torch.bfloat16)
     w = torch.randn(E, N, K, device=dev, dtype=torch.bfloat16)
     gr = bmoe.Groups(torch.tensor(counts, device=dev))
-    if precision == "fp4":
+    kw = {}
+    if precision.startswith("fp4"):
         a, w = bmoe.quantize_tokens(a, gr), bmoe.quantize_weights(w)
         alpha = 1 / a.gscale / w.gscale
     else:
-        alpha = torch.ones(E, device=dev)
+        alpha = torch.ones(E, device=dev, dtype=torch.float32)
     out, ws = torch.empty(T, N, device=dev, dtype=torch.bfloat16), bmoe.Workspace()
+    if precision == "fp4_glu":
+        out = torch.empty(T, N // 4, device=dev, dtype=torch.uint8)
+        sf = torch.empty((T + 127 * E + 127) // 128 * 128 * (N // 32), device=dev, dtype=torch.uint8)
+        kw["glu"] = sf, torch.ones(T, device=dev, dtype=torch.float32), torch.ones(T, device=dev, dtype=torch.float32)
+
+    if precision == "fp4_sum":
+        out = out.zero_()
+        kw["total"] = (torch.arange(T, device=dev) % (T // 8 + 1)).int(), torch.zeros(T, device=dev, dtype=torch.float32)  # zeros: sums stay finite
+
+    flush = torch.empty(64 << 20, device=dev, dtype=torch.float32)  # other layers' weights push this one's out of the cache between its calls
 
     def measure(config, iters):
         ev = []
         for i in range(iters + 2):
+            flush.zero_()
             s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             s.record()
-            bmoe.grouped_gemm(a=a, w=w, groups=gr, N=N, K=K, out=out, ws=ws, alpha=alpha, reuse=True, **config)
+            bmoe.grouped_gemm(a=a, w=w, groups=gr, N=N, K=K, out=out, ws=ws, alpha=alpha, reuse=True, **kw, **config)
             e.record()
             ev.append((s, e))
         ev[-1][1].synchronize()

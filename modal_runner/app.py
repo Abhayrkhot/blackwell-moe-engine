@@ -27,6 +27,7 @@ image = (
     .run_commands(*[f"curl -sSfo /tmp/s.deb {DEB}/{f} && dpkg -x /tmp/s.deb /tmp/s && mkdir -p /opt/sanitizer && "
                     f"mv $(find /tmp/s -maxdepth 4 -type d -name 'cuda-*') /opt/sanitizer/ && rm -rf /tmp/s*" for f in SANITIZERS])
     .add_local_dir(ROOT / "modal_runner", "/root/modal_runner", ignore=["**/__pycache__"])
+    .add_local_dir(ROOT / "build/lite", "/root/lite")  # the build without Blackwell kernels, from scripts/test_box.sh
     .add_local_dir(ROOT / "bmoe", "/root/work/bmoe", ignore=["**/__pycache__"])
     .add_local_dir(ROOT / "bench", "/root/work/bench", ignore=["**/__pycache__"])
     .add_local_dir(ROOT / "tests", "/root/work/tests", ignore=["**/__pycache__"])
@@ -42,10 +43,24 @@ big = (
     .add_local_file(ROOT / "modal_runner/fetch_kernels.py", "/root/fetch_kernels.py", copy=True)
     .run_commands("python /root/fetch_kernels.py")
 )
+serve = (
+    base.pip_install("vllm==0.36.0", "pyarrow", "tokenizers")
+    .pip_install("flashinfer-jit-cache==0.7.6.post1+cu130", extra_index_url="https://flashinfer.ai/whl/cu130")
+    .env({"FLASHINFER_CUBIN_DOWNLOAD_THREADS": "24", "FLASHINFER_LOGGING_LEVEL": "WARNING", "VLLM_HAS_FLASHINFER_CUBIN": "1"})
+    .add_local_file(ROOT / "modal_runner/fetch_kernels.py", "/root/fetch_kernels.py", copy=True)
+    .run_commands("python /root/fetch_kernels.py")
+    .apt_install("gcc", "libc6-dev")  # Triton compiles vLLM's helper kernels at start-up
+    # what `pip install` of this repo registers, without compiling it again
+    .run_commands("d=$(python -c 'import site; print(site.getsitepackages()[0])') && mkdir -p $d/bmoe-0.1.dist-info && "
+                  "printf 'Metadata-Version: 2.1\\nName: bmoe\\nVersion: 0.1\\n' > $d/bmoe-0.1.dist-info/METADATA && "
+                  "printf '[vllm.general_plugins]\\nbmoe = bmoe.vllm_plugin:register\\n' > $d/bmoe-0.1.dist-info/entry_points.txt && "
+                  "echo /root/work > $d/bmoe.pth")
+)
+for d in ("modal_runner", "bmoe", "bench"):
+    serve = serve.add_local_dir(ROOT / d, "/root/modal_runner" if d == "modal_runner" else f"/root/work/{d}", ignore=["**/__pycache__"])
 for d in ("modal_runner", "bmoe", "bench", "tests"):
     big = big.add_local_dir(ROOT / d, "/root/modal_runner" if d == "modal_runner" else f"/root/work/{d}", ignore=["**/__pycache__"])
 models = modal.Volume.from_name("bme-models", create_if_missing=True)
-BIG = {"vs_flashinfer"}
 vol = modal.Volume.from_name("bme-results", create_if_missing=True)
 app = modal.App("blackwell-moe-engine", image=image)
 
@@ -83,12 +98,36 @@ def run_big(stage: str, args: list[str], deadline_s: int, name: str):
     return work(stage, args, deadline_s, name)
 
 
+@app.function(image=serve, cpu=2, memory=16384, timeout=180, max_containers=1, retries=0)
+def preflight_serve(stage: str):
+    """The plugin must load, and find everything it patches, before a GPU is paid for."""
+    import os
+    os.environ["BMOE_VLLM"] = "1"
+    import vllm.model_executor.layers.quantization.modelopt as mo
+    from vllm.plugins import load_general_plugins
+
+    from vllm.utils.flashinfer import has_flashinfer
+
+    assert has_flashinfer(), "vLLM would fall back to slower kernels, an unfair baseline"
+    load_general_plugins()
+    assert mo.select_nvfp4_moe_backend.__module__ == "bmoe.vllm_plugin", "the plugin did not load"
+    return preflight.local(stage)
+
+
+@app.function(image=serve, gpu="B300", cpu=budget.CORES, memory=budget.GIB * 1024, volumes={"/results": vol, "/models": models},
+              timeout=600, max_containers=1, retries=0, scaledown_window=2)
+def run_serve(stage: str, args: list[str], deadline_s: int, name: str):
+    return work(stage, args, deadline_s, name)
+
+
 def work(stage: str, args: list[str], deadline_s: int, name: str):
     import subprocess
     import threading
 
     t0 = time.time()
     vol.reload()
+    if "A10" in subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout:  # cheap GPUs, for logic only
+        subprocess.run("cp /root/lite/_C*.so /root/work/bmoe/", shell=True, check=True)
     p = subprocess.Popen(["python", "-m", f"bench.{stage}", "--out", f"/results/{name}.jsonl", "--deadline",
                           str(deadline_s), *args], cwd="/root/work", stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True)
@@ -109,20 +148,23 @@ def work(stage: str, args: list[str], deadline_s: int, name: str):
 
 
 @app.local_entrypoint()
-def main(stage: str, timeout: int = 240, args: str = "", gpu: str = "B300"):
+def main(stage: str, timeout: int = 240, args: str = "", gpu: str = "B300", check_only: bool = False):
     name = stage if gpu == "B300" else f"{stage}_{gpu.lower().replace(':', 'x')}"  # each GPU setup has its own results
-    call = (preflight_big if stage in BIG else preflight).spawn(stage)
+    check, run = {"vs_flashinfer": (preflight_big, run_big), "vllm_serve": (preflight_serve, run_serve)}.get(stage, (preflight, run_stage))
+    call = check.spawn(stage)
     try:
-        print("preflight ok:", call.get(timeout=240))
+        print("preflight ok:", call.get(timeout=1200))
     except BaseException:
         call.cancel()
         raise
+    if check_only:
+        return
     d = budget.reserve(stage, timeout, gpu)
     # Queueing for a GPU is free, so cost uses the container's own clock. If the run dies before
     # reporting, the ledger keeps its worst case.
     try:
         # the bench stops itself 20 s before the hard kill, so the last commit always lands
-        code, text, gpu_s = (run_big if stage in BIG else run_stage).with_options(timeout=timeout, gpu=gpu).remote(
+        code, text, gpu_s = run.with_options(timeout=timeout, gpu=gpu).remote(
             stage, args.split(), timeout - 20, name)
         if text:
             (ROOT / "results").mkdir(exist_ok=True)

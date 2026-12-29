@@ -8,7 +8,7 @@ import torch
 
 from . import _C
 
-__all__ = ["arch", "Groups", "QTensor", "quantize_weights", "quantize_tokens", "grouped_gemm", "Workspace", "kernels"]
+__all__ = ["arch", "Groups", "QTensor", "quantize_weights", "quantize_tokens", "grouped_gemm", "Workspace", "kernels", "glu_kernels", "sum_kernels", "pack_weights"]
 
 GMAX = 6.0 * 448.0  # largest E2M1 value times largest scale
 
@@ -23,7 +23,17 @@ def arch() -> int:
 
 def kernels(sm: int | None = None) -> list[str]:
     """The kernels that run on this GPU. Without a Blackwell GPU: those for B300."""
-    return sorted(_C.kernels(sm or arch() or 103))
+    return sorted(_C.kernels(sm or arch() or 103, 0))
+
+
+def glu_kernels(sm: int | None = None) -> list[str]:
+    """Up/gate kernels whose output stage applies SwiGLU and writes NVFP4 (see grouped_gemm's glu)."""
+    return sorted(_C.kernels(sm or arch() or 103, 1))
+
+
+def sum_kernels(sm: int | None = None) -> list[str]:
+    """Down kernels whose output stage adds each row to its token's output (see grouped_gemm's total)."""
+    return sorted(_C.kernels(sm or arch() or 103, 2))
 
 
 def pad128(n):
@@ -89,6 +99,31 @@ def quantize_weights(w: torch.Tensor) -> QTensor:
     return QTensor(q, sf, g)
 
 
+def pack_weights(q: torch.Tensor, scale: torch.Tensor, gscale: torch.Tensor) -> QTensor:
+    """Weights that are NVFP4 already, such as a calibrated checkpoint, in this library's scale layout.
+
+    q [E, N, K / 2] holds two values per byte, the first in the low half; scale [E, N, K / 16] holds E4M3 codes as bytes;
+    gscale [E]. A weight is value * scale / gscale."""
+    E, N, S = scale.shape
+    sf = torch.zeros(E * pad128(N) * S, dtype=torch.uint8, device=q.device)
+    at = scale_index(torch.arange(N, device=q.device), S)
+    for e in range(E):
+        sf[e * pad128(N) * S + at] = scale[e]
+    return QTensor(q.contiguous(), sf, gscale.float())
+
+
+def interleave(w: torch.Tensor) -> torch.Tensor:
+    """[E, 2I, ...] gate rows then up rows -> 16 gate rows, 16 up rows, and so on: the order glu kernels need."""
+    E, n, rest = w.shape[0], w.shape[1], w.shape[2:]
+    return w.reshape(E, 2, n // 32, 16, *rest).transpose(1, 2).reshape(E, n, *rest).contiguous()
+
+
+def glu_bound(w) -> torch.Tensor:
+    """Per expert, the largest |gate row i| |up row i|: times |x|^2 it bounds every SwiGLU output."""
+    n = torch.stack([e.float().norm(dim=1) for e in w])  # w: [E, 2I, H], or one [2I, H] at a time
+    return n.view(len(n), 2, -1).prod(1).amax(1)
+
+
 def quantize_tokens(x: torch.Tensor, groups: Groups, rows: torch.Tensor | None = None) -> QTensor:
     """Tokens grouped by expert -> NVFP4 with one global scale. `rows` gathers x[rows] on the fly."""
     T, K = (x.shape[0] if rows is None else rows.numel()), x.shape[1]
@@ -117,19 +152,22 @@ class Workspace:
 
 
 def grouped_gemm(kernel, a, w, groups: Groups, N, K, *, out, ws: Workspace, alpha=None, sm_count=0, cluster=(1, 1),
-                 raster_n=False, reuse=False, part=0, pdl=False):
+                 raster_n=False, reuse=False, part=0, pdl=False, glu=None, total=None):
     """out[rows of e] = a[rows of e] @ w[e].T in one launch. NVFP4 kernels take QTensors, BF16 takes tensors.
 
     part: 0 runs everything, 1 only writes the per-expert arguments, 2 only multiplies (after a matching part 1).
-    pdl: overlap this kernel's setup with the end of the previous kernel on the stream."""
+    pdl: overlap this kernel's setup with the end of the previous kernel on the stream.
+    glu: for the glu kernels, (out_sf, row_in, row_out). The product of row r times row_in[r] goes through SwiGLU, times
+    row_out[r], into NVFP4: values in out [rows, N / 4] and scales in out_sf. w must be interleaved (see interleave).
+    total: for the sum kernels, (token, row_in). Row r of the product times row_in[r] is added to out[token[r]]; clear out first."""
     fp4 = kernel.startswith("fp4")
     if fp4:
         alpha = (1.0 / a.gscale / w.gscale) if alpha is None else alpha
         args = (a.q, a.sf, w.q, w.sf)
     else:
-        alpha = torch.ones(groups.E, device=out.device) if alpha is None else alpha
+        alpha = torch.ones(groups.E, device=out.device, dtype=torch.float32) if alpha is None else alpha
         args = (a, None, w, None)
     buf, same = ws.get(kernel, groups.E, N, K, out.device, (sm_count, cluster))
     _C.grouped_gemm(kernel, *args, groups.offsets, groups.pad_offsets, alpha.contiguous(), out, buf, N, K, sm_count,
-                    *cluster, raster_n, reuse and same, part, pdl)
+                    *cluster, raster_n, reuse and same, part, pdl, *(glu or (None, total and total[1], None)), total and total[0])
     return out

@@ -1,0 +1,537 @@
+{
+ "cap": 12.75,
+ "month": "2026-12",
+ "start_metered": 16.86031434,
+ "runs": [
+  {
+   "stage": "smoke",
+   "start": "2026-12-28 22:47:11",
+   "timeout_s": 240,
+   "worst": 0.8647,
+   "wall_s": 894.9,
+   "cost": 0.05,
+   "ok": false,
+   "note": "15 failed container starts over two launches (import error, bench never ran). Modal metered $0.021 for the first 8; the rest is an estimate"
+  },
+  {
+   "stage": "smoke",
+   "start": "2026-12-28 23:06:20",
+   "timeout_s": 240,
+   "worst": 0.8647,
+   "wall_s": 38.6,
+   "cost": 0.1012,
+   "ok": true
+  },
+  {
+   "stage": "block",
+   "start": "2026-12-28 23:10:57",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 47.0,
+   "cost": 0.1232,
+   "ok": true
+  },
+  {
+   "stage": "few",
+   "start": "2026-12-29 00:12:21",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 36.9,
+   "cost": 0.0967,
+   "ok": true
+  },
+  {
+   "stage": "fixed",
+   "start": "2026-12-29 00:17:14",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 37.6,
+   "cost": 0.0984,
+   "ok": true
+  },
+  {
+   "stage": "overlap",
+   "start": "2026-12-29 00:20:23",
+   "timeout_s": 230,
+   "worst": 0.8385,
+   "wall_s": 42.0,
+   "cost": 0.11,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 00:21:09",
+   "timeout_s": 150,
+   "worst": 0.6289,
+   "wall_s": 33.7,
+   "cost": 0.0884,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 00:26:52",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 36.1,
+   "cost": 0.0945,
+   "ok": true
+  },
+  {
+   "stage": "stages",
+   "start": "2026-12-29 00:27:12",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 37.1,
+   "cost": 0.0973,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 00:33:13",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 35.9,
+   "cost": 0.0941,
+   "ok": true
+  },
+  {
+   "stage": "tune",
+   "start": "2026-12-29 00:33:32",
+   "timeout_s": 280,
+   "worst": 0.9696,
+   "wall_s": 49.4,
+   "cost": 0.1293,
+   "ok": true
+  },
+  {
+   "stage": "vs_cudnn",
+   "start": "2026-12-29 00:37:33",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 71.5,
+   "cost": 0.1873,
+   "ok": true
+  },
+  {
+   "stage": "cluster",
+   "start": "2026-12-29 00:39:29",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 41.9,
+   "cost": 0.1098,
+   "ok": true
+  },
+  {
+   "stage": "cluster",
+   "start": "2026-12-29 00:41:57",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 40.7,
+   "cost": 0.1066,
+   "ok": true
+  },
+  {
+   "stage": "cluster",
+   "start": "2026-12-29 00:44:33",
+   "timeout_s": 150,
+   "worst": 0.6289,
+   "wall_s": 51.9,
+   "cost": 0.1361,
+   "ok": true
+  },
+  {
+   "stage": "cluster",
+   "start": "2026-12-29 00:47:03",
+   "timeout_s": 140,
+   "worst": 0.6027,
+   "wall_s": 51.2,
+   "cost": 0.1341,
+   "ok": true
+  },
+  {
+   "stage": "vs_cudnn",
+   "start": "2026-12-29 00:47:45",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 68.4,
+   "cost": 0.1792,
+   "ok": true
+  },
+  {
+   "stage": "anatomy",
+   "start": "2026-12-29 00:50:39",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 75.2,
+   "cost": 0.197,
+   "ok": true
+  },
+  {
+   "stage": "anatomy",
+   "start": "2026-12-29 00:54:25",
+   "timeout_s": 150,
+   "worst": 0.6289,
+   "wall_s": 37.1,
+   "cost": 0.0973,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "start": "2026-12-29 00:57:30",
+   "timeout_s": 280,
+   "worst": 0.9696,
+   "wall_s": 46.7,
+   "cost": 0.1224,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "start": "2026-12-29 00:58:21",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 41.2,
+   "cost": 0.1081,
+   "ok": true
+  },
+  {
+   "stage": "final",
+   "start": "2026-12-29 00:58:45",
+   "timeout_s": 290,
+   "worst": 0.9958,
+   "wall_s": 60.2,
+   "cost": 0.1576,
+   "ok": true
+  },
+  {
+   "stage": "debug",
+   "start": "2026-12-29 00:59:48",
+   "timeout_s": 60,
+   "worst": 0.3931,
+   "wall_s": 34.0,
+   "cost": 0.0891,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "start": "2026-12-29 01:01:47",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 65.1,
+   "cost": 0.1706,
+   "ok": true
+  },
+  {
+   "stage": "final",
+   "start": "2026-12-29 01:02:38",
+   "timeout_s": 290,
+   "worst": 0.9958,
+   "wall_s": 62.7,
+   "cost": 0.1643,
+   "ok": true
+  },
+  {
+   "stage": "tune",
+   "start": "2026-12-29 01:04:20",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 52.0,
+   "cost": 0.1362,
+   "ok": true
+  },
+  {
+   "stage": "vs_cudnn",
+   "start": "2026-12-29 01:04:55",
+   "timeout_s": 280,
+   "worst": 0.9696,
+   "wall_s": 79.9,
+   "cost": 0.2093,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 01:06:00",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 34.4,
+   "cost": 0.0902,
+   "ok": true
+  },
+  {
+   "stage": "stages",
+   "start": "2026-12-29 01:06:20",
+   "timeout_s": 60,
+   "worst": 0.3931,
+   "wall_s": 35.9,
+   "cost": 0.094,
+   "ok": true
+  },
+  {
+   "stage": "overlap",
+   "start": "2026-12-29 01:06:40",
+   "timeout_s": 150,
+   "worst": 0.6289,
+   "wall_s": 38.6,
+   "cost": 0.101,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "start": "2026-12-29 01:07:38",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 53.2,
+   "cost": 0.1393,
+   "ok": true
+  },
+  {
+   "stage": "final",
+   "start": "2026-12-29 01:08:17",
+   "timeout_s": 290,
+   "worst": 0.9958,
+   "wall_s": 79.6,
+   "cost": 0.2085,
+   "ok": true
+  },
+  {
+   "stage": "anatomy",
+   "start": "2026-12-29 01:10:44",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 42.9,
+   "cost": 0.1125,
+   "ok": true
+  },
+  {
+   "stage": "cold",
+   "gpu": "B300",
+   "start": "2026-12-29 01:28:49",
+   "timeout_s": 170,
+   "worst": 0.6813,
+   "wall_s": 42.2,
+   "cost": 0.1107,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:29:16",
+   "timeout_s": 330,
+   "worst": 1.1006,
+   "wall_s": 122.4,
+   "cost": 0.3207,
+   "ok": true
+  },
+  {
+   "stage": "cold",
+   "gpu": "B300",
+   "start": "2026-12-29 01:34:00",
+   "timeout_s": 110,
+   "worst": 0.5241,
+   "wall_s": 37.6,
+   "cost": 0.0984,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:34:22",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 49.0,
+   "cost": 0.1284,
+   "ok": true
+  },
+  {
+   "stage": "cold",
+   "gpu": "B300",
+   "start": "2026-12-29 01:41:14",
+   "timeout_s": 110,
+   "worst": 0.5241,
+   "wall_s": 41.5,
+   "cost": 0.1087,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:41:40",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 32.7,
+   "cost": 0.0856,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "gpu": "B300",
+   "start": "2026-12-29 01:50:58",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 49.5,
+   "cost": 0.1296,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "gpu": "B200",
+   "start": "2026-12-29 01:51:31",
+   "timeout_s": 200,
+   "worst": 0.6393,
+   "wall_s": 73.0,
+   "cost": 0.1609,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:52:30",
+   "timeout_s": 260,
+   "worst": 0.9172,
+   "wall_s": 128.5,
+   "cost": 0.3367,
+   "ok": true
+  },
+  {
+   "stage": "model",
+   "gpu": "B300",
+   "start": "2026-12-29 02:09:37",
+   "timeout_s": 420,
+   "worst": 1.3364,
+   "wall_s": 49.5,
+   "cost": 0.1296,
+   "ok": true
+  },
+  {
+   "stage": "vs_flashinfer",
+   "gpu": "B300",
+   "start": "2026-12-29 02:09:42",
+   "timeout_s": 170,
+   "worst": 0.6813,
+   "wall_s": 200,
+   "cost": 0.5241,
+   "ok": false,
+   "note": "stopped before reporting; time from its start to its end"
+  },
+  {
+   "stage": "model",
+   "gpu": "B300",
+   "start": "2026-12-29 02:11:03",
+   "timeout_s": 440,
+   "worst": 1.3888,
+   "wall_s": 60.4,
+   "cost": 0.1583,
+   "ok": true
+  },
+  {
+   "stage": "model",
+   "gpu": "B300",
+   "start": "2026-12-29 02:15:36",
+   "timeout_s": 440,
+   "worst": 1.3888,
+   "wall_s": 94.5,
+   "cost": 0.2476,
+   "ok": true
+  },
+  {
+   "stage": "vs_flashinfer",
+   "gpu": "B300",
+   "start": "2026-12-29 02:15:43",
+   "timeout_s": 400,
+   "worst": 1.284,
+   "wall_s": 198.9,
+   "cost": 0.5211,
+   "ok": false,
+   "note": "stopped before reporting; time from its start to its end"
+  },
+  {
+   "stage": "suite",
+   "gpu": "B300",
+   "start": "2026-12-29 02:16:42",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 52.6,
+   "cost": 0.1378,
+   "ok": true
+  },
+  {
+   "stage": "suite",
+   "gpu": "B200",
+   "start": "2026-12-29 02:16:47",
+   "timeout_s": 200,
+   "worst": 0.6393,
+   "wall_s": 75.7,
+   "cost": 0.1668,
+   "ok": true
+  },
+  {
+   "stage": "vs_cudnn",
+   "gpu": "B300",
+   "start": "2026-12-29 02:18:57",
+   "timeout_s": 240,
+   "worst": 0.8647,
+   "wall_s": 81.0,
+   "cost": 0.2122,
+   "ok": true
+  },
+  {
+   "stage": "vs_flashinfer",
+   "gpu": "B300",
+   "start": "2026-12-29 02:19:01",
+   "timeout_s": 400,
+   "worst": 1.284,
+   "wall_s": 272.8,
+   "cost": 0.7148,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "gpu": "B300",
+   "start": "2026-12-29 02:21:14",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 35.2,
+   "cost": 0.0923,
+   "ok": true
+  },
+  {
+   "stage": "anatomy",
+   "gpu": "B300",
+   "start": "2026-12-29 02:21:17",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 38.9,
+   "cost": 0.1019,
+   "ok": true
+  },
+  {
+   "stage": "tune",
+   "gpu": "B300",
+   "start": "2026-12-29 02:21:19",
+   "timeout_s": 150,
+   "worst": 0.6289,
+   "wall_s": 48.2,
+   "cost": 0.1263,
+   "ok": true
+  },
+  {
+   "stage": "final",
+   "gpu": "B300",
+   "start": "2026-12-29 02:22:01",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 93.1,
+   "cost": 0.244,
+   "ok": true
+  },
+  {
+   "stage": "final",
+   "gpu": "B200",
+   "start": "2026-12-29 02:22:07",
+   "timeout_s": 200,
+   "worst": 0.6393,
+   "wall_s": 103.4,
+   "cost": 0.2279,
+   "ok": true
+  }
+ ]
+}

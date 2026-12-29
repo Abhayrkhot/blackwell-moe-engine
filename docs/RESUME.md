@@ -42,8 +42,11 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - [x] Compute Sanitizer on the B300, with planted bugs as controls (`sanitize`)
 - [x] B200 (`suite`, `final`) and two-GPU expert parallelism (`multi`, `scripts/stage.sh multi 200 B300:2`)
 
-Open: FlashInfer's TensorRT-LLM kernels are faster in NVFP4 at every size, most at one token and at 8,192 tokens. Not tested:
-more than two GPUs, two B200s, a real serving engine, calibrated NVFP4 weights.
+- [x] SwiGLU and the final sum inside the multiplies (`glu`, `vs_flashinfer`, `sanitize`, `suite`)
+- [x] vLLM plugin (`vllm_serve`), NVIDIA's calibrated weights (`model`), four and eight GPUs (`multi`)
+
+Open: decode in vLLM is slower than with vLLM's own kernels, and small batches trail FlashInfer. Not tested: the fused kernels on a B200,
+the vLLM plugin together with expert parallelism, more than one machine. The "Complete block", tuner, stage and B200 tables predate the fused stages.
 
 ## Notes
 
@@ -117,3 +120,16 @@ Later correction: most of the cold small-batch gap was the benchmark recomputing
 - cuDNN's first plan raises an illegal instruction when every expert has exactly one row (64 experts). Ours are fine.
 - `memcheck` does not see writes through TMA: a deliberate overrun went unnoticed. Guard rows in `tests/test_kernels.py` cover it.
 - tokenizers 1.0 removed `Tokenizer.encode`; the image pins 0.22.2.
+
+## Phase 9: fused output stages, vLLM, calibrated weights, 4 and 8 GPUs (2026-12-29)
+
+- SwiGLU plus requantization and the sum over experts moved into custom CUTLASS output stages. At 8,192 tokens and 64 experts the block went
+  from 490 to about 330 us. The sum adds four BF16 values per atomic (`red...v4.bf16x2`), so its last bits depend on the order of arrival.
+- vLLM needs `VLLM_HAS_FLASHINFER_CUBIN=1` with the PyPI wheels. Without it vLLM quietly leaves FlashInfer out, and the baseline is unfair.
+  vLLM also sets BF16 as torch's default dtype, which broke the tuner until every dtype there was explicit.
+- vLLM decode: 20 us per layer slower at one request, of which the isolated benchmark shows about 6. Next step: trace one decode step with both
+  kernels and look at instruction cache misses and the number of launches.
+- The error of NVIDIA's calibrated weights equals plain rounding's, so nothing was gained or lost by loading them.
+- Expert parallelism: the first version used NCCL barriers around the stores, a fixed cost of about 200 us. Flags in peer memory, waited on by
+  a kernel, removed it and made CUDA graphs possible. The waiting kernel traps after 60 s, so a missing GPU does not hang the others forever.
+- PyTorch's own IPC mapping gave addresses our kernels could not use; `open_peer` maps the handle in the current device context instead.

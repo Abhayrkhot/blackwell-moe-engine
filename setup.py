@@ -4,7 +4,7 @@ import os
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
-# Blackwell kernels exist only for compute_103a (B300) and compute_100a (B200); the quantizer also builds for the local dev GPU (sm_86).
+# Blackwell kernels exist only for compute_103a (B300) and compute_100a (B200); a BME_LITE build is for the local dev GPU (sm_86).
 os.environ["TORCH_CUDA_ARCH_LIST"] = "8.6"
 here = os.path.dirname(os.path.abspath(__file__))
 # BME_LITE=1 leaves out the Blackwell kernels, so the quantizer can be tested on an older GPU.
@@ -17,6 +17,7 @@ if not LITE:
 setup(
     name="bmoe",
     packages=["bmoe"],
+    entry_points={"vllm.general_plugins": ["bmoe = bmoe.vllm_plugin:register"]},
     ext_modules=[CUDAExtension(
         "bmoe._C",
         SRC + ["csrc/ext.cpp"],

@@ -4,3 +4,4 @@
 {"key": {"suite": "tests"}, "build": "8f62f79cdc5b", "passed": 621, "skipped": 1, "row_s": 16.75}
 {"key": {"suite": "tests"}, "build": "8f9f391e6df9", "passed": 787, "skipped": 1, "row_s": 15.01}
 {"key": {"suite": "tests"}, "build": "9dfd14932c64", "passed": 803, "skipped": 1, "row_s": 18.05}
+{"key": {"suite": "tests"}, "build": "21cc7142d984", "passed": 1313, "skipped": 1, "row_s": 19.69}

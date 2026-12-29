@@ -1,0 +1,15 @@
+{"key": {"kernels": "vllm", "what": "speed", "n": 1, "prompt": 512}, "build": "0b29eb91f182", "prefill_ms": 67.42, "prefill_tok_s": 7595, "step_ms": 2.4744, "decode_tok_s": 404, "layers": 0, "row_s": 3.21}
+{"key": {"kernels": "vllm", "what": "speed", "n": 32, "prompt": 512}, "build": "0b29eb91f182", "prefill_ms": 141.66, "prefill_tok_s": 115658, "step_ms": 4.9983, "decode_tok_s": 6402, "layers": 0, "row_s": 4.55}
+{"key": {"kernels": "vllm", "what": "speed", "n": 256, "prompt": 512}, "build": "0b29eb91f182", "prefill_ms": 1133.91, "prefill_tok_s": 115593, "step_ms": 8.207, "decode_tok_s": 31193, "layers": 0, "row_s": 12.86}
+{"key": {"kernels": "vllm", "what": "ppl"}, "build": "0b29eb91f182", "loss": 2.18378, "ppl": 8.8798, "tokens": 296815, "row_s": 5.29}
+{"key": {"kernels": "vllm", "what": "greedy"}, "build": "0b29eb91f182", "first_token": 1.0, "same_prefix": 64.0, "of": 64, "row_s": 1.47}
+{"key": {"kernels": "bmoe", "what": "speed", "n": 1, "prompt": 512}, "build": "79c8944dac17", "prefill_ms": 52.26, "prefill_tok_s": 9797, "step_ms": 3.5283, "decode_tok_s": 283, "layers": 48, "row_s": 3.45}
+{"key": {"kernels": "bmoe", "what": "speed", "n": 32, "prompt": 512}, "build": "79c8944dac17", "prefill_ms": 111.91, "prefill_tok_s": 146407, "step_ms": 6.112, "decode_tok_s": 5236, "layers": 48, "row_s": 5.16}
+{"key": {"kernels": "bmoe", "what": "speed", "n": 256, "prompt": 512}, "build": "79c8944dac17", "prefill_ms": 868.29, "prefill_tok_s": 150953, "step_ms": 9.8068, "decode_tok_s": 26104, "layers": 48, "row_s": 11.95}
+{"key": {"kernels": "bmoe", "what": "ppl"}, "build": "79c8944dac17", "loss": 2.18131, "ppl": 8.8579, "tokens": 296815, "row_s": 5.5}
+{"key": {"kernels": "bmoe", "what": "greedy"}, "build": "79c8944dac17", "first_token": 0.8906, "same_prefix": 8.8, "of": 64, "row_s": 2.12}
+{"key": {"kernels": "bmoe", "what": "speed", "n": 1, "prompt": 512}, "build": "21cc7142d984", "prefill_ms": 51.68, "prefill_tok_s": 9908, "step_ms": 3.4193, "decode_tok_s": 292, "layers": 48, "row_s": 3.19}
+{"key": {"kernels": "bmoe", "what": "speed", "n": 32, "prompt": 512}, "build": "21cc7142d984", "prefill_ms": 110.14, "prefill_tok_s": 148756, "step_ms": 6.0167, "decode_tok_s": 5319, "layers": 48, "row_s": 4.74}
+{"key": {"kernels": "bmoe", "what": "speed", "n": 256, "prompt": 512}, "build": "21cc7142d984", "prefill_ms": 763.34, "prefill_tok_s": 171708, "step_ms": 9.8031, "decode_tok_s": 26114, "layers": 48, "row_s": 10.92}
+{"key": {"kernels": "bmoe", "what": "ppl"}, "build": "21cc7142d984", "loss": 2.18134, "ppl": 8.8581, "tokens": 296815, "row_s": 4.51}
+{"key": {"kernels": "bmoe", "what": "greedy"}, "build": "21cc7142d984", "first_token": 0.9375, "same_prefix": 8.3, "of": 64, "row_s": 1.57}
