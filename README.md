@@ -1,17 +1,23 @@
 # blackwell-moe-engine
 
-A complete mixture-of-experts feed-forward block for NVIDIA Blackwell Ultra (B300), in native NVFP4 and BF16, with a
+A complete mixture-of-experts feed-forward block for NVIDIA Blackwell (B200 and B300), in native NVFP4 and BF16, with a
 PyTorch API. All experts run in one launch per GEMM, and token counts never visit the host.
 
 ![Block time](docs/block.png)
 
 Measured on one B300 (details, all rows and caveats in [docs/RESULTS.md](docs/RESULTS.md)):
 
-- NVFP4 block against this library's own tuned BF16 block: median 1.9x over 36 workloads, up to 2.75x, no gain for a
-  single token.
-- NVFP4 grouped GEMM against cuDNN 9.24: level to 1.13x faster at 65,536 token rows; slower on small batches with a cold cache
-  (0.69x at worst). BF16 is mostly behind cuDNN (0.79x to 1.01x).
-- Accuracy was checked on random data only (0.23 relative error for the NVFP4 block). No real model was evaluated.
+- **NVFP4 against BF16**, both from this library: median 1.9x over 36 block workloads as CUDA graphs (1.7x called eagerly), up to 2.8x,
+  no gain for a single token.
+- **Against FlashInfer 0.7.8**, the kernels vLLM uses: FlashInfer is faster in NVFP4. This block runs at 0.54x to 0.84x the speed
+  of its best backend (median 0.76x). In BF16 they are close (median 0.95x).
+- **Against cuDNN 9.24**, grouped GEMM only: NVFP4 is level on small batches (0.98x to 1.00x) and 1.09x to 1.16x at 65,536 token rows.
+  BF16 is mostly behind (0.79x to 1.02x).
+- **Qwen3-30B-A3B** with these blocks: perplexity 8.46 in BF16 and 8.64 in NVFP4, MMLU 77.8% and 77.0%. The whole model gets 2% to
+  10% faster, since most of its time is outside the MoE blocks.
+- **Two B300s** sharing the experts: median 1.18x in NVFP4 and 1.41x in BF16.
+
+If you want the fastest NVFP4 MoE block today, use FlashInfer. This repo is a compact, readable one, with every measurement included.
 
 ## Use
 
@@ -26,6 +32,12 @@ moe.tune(x, expert_ids, weights)     # optional: measure the kernels for this ba
 It works inside `torch.cuda.graph` after one eager call at that size. H and I must be multiples of 64. Expert ids
 outside the valid range are clamped on the GPU, because raising there is not possible.
 
+Expert parallelism: give each GPU its own experts' weights and sum over a `torch.distributed` group.
+
+```python
+moe = MoEEngine(w_up[lo:hi], w_down[lo:hi], first=lo, group=group, experts=E)   # same x, ids and weights on every GPU
+```
+
 ## What makes it fast
 
 - Each token is quantized once and written to every expert it goes to, with its own scale, in one kernel.
@@ -36,9 +48,10 @@ outside the valid range are clamped on the GPU, because raising there is not pos
 ## Build and test
 
 ```bash
-scripts/build.sh          # compile for sm_103a in Docker on a build machine
+scripts/build.sh          # compile for B200 and B300 in Docker on a build machine
 scripts/test_box.sh       # quantizer, routing and block logic on an older GPU
-scripts/stage.sh suite    # every test on a B300 through Modal, with a hard spending cap
+scripts/stage.sh suite    # every test on a B300 through Modal, with a hard spending cap (add "200 B200" for a B200)
+scripts/stage.sh sanitize # Compute Sanitizer on the B300 kernels
 python3 scripts/report.py # rebuild docs/RESULTS.md from results/*.jsonl
 ```
 

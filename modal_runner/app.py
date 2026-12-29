@@ -22,7 +22,7 @@ SANITIZERS = ["cuda-sanitizer-13-1_13.1.118-1_amd64.deb"]
 image = (
     modal.Image.from_registry("python:3.12-slim-trixie")
     .pip_install("torch==2.14.1", index_url="https://download.pytorch.org/whl/cu130")
-    .pip_install("numpy", "pytest==9.0.2", "nvidia-cudnn-frontend==1.35.1")
+    .pip_install("numpy", "pytest==9.0.2", "nvidia-cudnn-frontend==1.35.1", "safetensors", "tokenizers==0.22.2", "pyarrow")
     .apt_install("curl")
     .run_commands(*[f"curl -sSfo /tmp/s.deb {DEB}/{f} && dpkg -x /tmp/s.deb /tmp/s && mkdir -p /opt/sanitizer && "
                     f"mv $(find /tmp/s -maxdepth 4 -type d -name 'cuda-*') /opt/sanitizer/ && rm -rf /tmp/s*" for f in SANITIZERS])
@@ -31,6 +31,21 @@ image = (
     .add_local_dir(ROOT / "bench", "/root/work/bench", ignore=["**/__pycache__"])
     .add_local_dir(ROOT / "tests", "/root/work/tests", ignore=["**/__pycache__"])
 )
+FI = "0.7.8"
+base = modal.Image.from_registry("python:3.12-slim-trixie")
+# FlashInfer brings its kernels as a prebuilt wheel plus NVIDIA's TensorRT-LLM kernels, downloaded once here.
+big = (
+    base.pip_install("torch==2.14.1", index_url="https://download.pytorch.org/whl/cu130")
+    .pip_install("numpy", "nvidia-cudnn-frontend==1.35.1", f"flashinfer-python=={FI}")
+    .pip_install(f"flashinfer-jit-cache=={FI}+cu130", extra_index_url="https://flashinfer.ai/whl/cu130")
+    .env({"FLASHINFER_CUBIN_DOWNLOAD_THREADS": "24", "FLASHINFER_LOGGING_LEVEL": "WARNING"})
+    .add_local_file(ROOT / "modal_runner/fetch_kernels.py", "/root/fetch_kernels.py", copy=True)
+    .run_commands("python /root/fetch_kernels.py")
+)
+for d in ("modal_runner", "bmoe", "bench", "tests"):
+    big = big.add_local_dir(ROOT / d, "/root/modal_runner" if d == "modal_runner" else f"/root/work/{d}", ignore=["**/__pycache__"])
+models = modal.Volume.from_name("bme-models", create_if_missing=True)
+BIG = {"vs_flashinfer"}
 vol = modal.Volume.from_name("bme-results", create_if_missing=True)
 app = modal.App("blackwell-moe-engine", image=image)
 
@@ -44,12 +59,31 @@ def preflight(stage: str):
     import bmoe
 
     py_compile.compile(f"/root/work/bench/{stage}.py", doraise=True)
+    if stage == "vs_flashinfer":
+        import flashinfer  # noqa: F401
+    if stage == "model":
+        import pyarrow, safetensors, tokenizers  # noqa: E401, F401
     return bmoe.kernels()
 
 
-@app.function(gpu="B300", cpu=budget.CORES, memory=budget.GIB * 1024, volumes={"/results": vol}, timeout=600,
+@app.function(image=big, cpu=1, memory=8192, timeout=120, max_containers=1, retries=0)
+def preflight_big(stage: str):
+    return preflight.local(stage)
+
+
+@app.function(gpu="B300", cpu=budget.CORES, memory=budget.GIB * 1024, volumes={"/results": vol, "/models": models}, timeout=600,
               max_containers=1, retries=0, scaledown_window=2)
 def run_stage(stage: str, args: list[str], deadline_s: int, name: str):
+    return work(stage, args, deadline_s, name)
+
+
+@app.function(image=big, gpu="B300", cpu=budget.CORES, memory=budget.GIB * 1024, volumes={"/results": vol},
+              timeout=600, max_containers=1, retries=0, scaledown_window=2)
+def run_big(stage: str, args: list[str], deadline_s: int, name: str):
+    return work(stage, args, deadline_s, name)
+
+
+def work(stage: str, args: list[str], deadline_s: int, name: str):
     import subprocess
     import threading
 
@@ -77,7 +111,7 @@ def run_stage(stage: str, args: list[str], deadline_s: int, name: str):
 @app.local_entrypoint()
 def main(stage: str, timeout: int = 240, args: str = "", gpu: str = "B300"):
     name = stage if gpu == "B300" else f"{stage}_{gpu.lower().replace(':', 'x')}"  # each GPU setup has its own results
-    call = preflight.spawn(stage)
+    call = (preflight_big if stage in BIG else preflight).spawn(stage)
     try:
         print("preflight ok:", call.get(timeout=240))
     except BaseException:
@@ -88,7 +122,8 @@ def main(stage: str, timeout: int = 240, args: str = "", gpu: str = "B300"):
     # reporting, the ledger keeps its worst case.
     try:
         # the bench stops itself 20 s before the hard kill, so the last commit always lands
-        code, text, gpu_s = run_stage.with_options(timeout=timeout, gpu=gpu).remote(stage, args.split(), timeout - 20, name)
+        code, text, gpu_s = (run_big if stage in BIG else run_stage).with_options(timeout=timeout, gpu=gpu).remote(
+            stage, args.split(), timeout - 20, name)
         if text:
             (ROOT / "results").mkdir(exist_ok=True)
             (ROOT / f"results/{name}.jsonl").write_text(text)

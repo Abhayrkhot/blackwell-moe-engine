@@ -6,8 +6,6 @@ from bench.common import Rows, timed
 from bmoe import tune
 from bmoe.moe import MoEEngine, moe_loop
 
-R = Rows()
-tune.PATH = R.path.with_name("final_tune_cache.json")
 SHAPES = [(64, 8, 2048, 1024), (32, 4, 4096, 2048), (128, 4, 2880, 2880)]  # experts, top-k, hidden, intermediate
 have = [None, None]
 
@@ -58,9 +56,12 @@ def workload(shape, T, skew):
     return row
 
 
-for rep in range(2):
-    for shape in SHAPES:
-        for T in (1, 8, 64, 512, 2048, 8192):
-            for skew in (False, True):
-                R.run(dict(zip(("E", "topk", "H", "I"), shape), T=T, skew=skew, rep=rep), lambda: workload(shape, T, skew))
-print("failed rows:", R.failed)
+if __name__ == "__main__":
+    R = Rows()
+    tune.PATH = R.path.with_name("final_tune_cache.json")
+    for rep in range(2):
+        for shape in SHAPES:
+            for T in (1, 8, 64, 512, 2048, 8192):
+                for skew in (False, True):
+                    R.run(dict(zip(("E", "topk", "H", "I"), shape), T=T, skew=skew, rep=rep), lambda: workload(shape, T, skew))
+    print("failed rows:", R.failed)

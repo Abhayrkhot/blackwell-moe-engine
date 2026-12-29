@@ -135,3 +135,15 @@ assert torch.equal(y, MoEEngine(*w, {kernel!r}, overlap=False)(*b))
 """
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-800:]
+
+
+@pytest.mark.parametrize("kernel", bmoe.kernels() or ["none"])
+def test_writes_stay_inside_the_output(kernel):
+    """Guard rows around the output stay untouched. Compute Sanitizer cannot see writes made by the TMA engine."""
+    counts, N, K, pad = [1, 0, 127, 129, 3], 1008, 256, 256
+    a, w, gr, qa, qw, _ = setup(kernel, counts, N, K)
+    T = sum(counts)
+    big = torch.full((T + 2 * pad, N), 12345.0, device="cuda", dtype=torch.bfloat16)
+    bmoe.grouped_gemm(kernel, qa, qw, gr, N, K, out=big[pad : pad + T], ws=bmoe.Workspace())
+    assert (big[:pad] == big[0, 0]).all() and (big[pad + T :] == big[0, 0]).all()
+    assert (big[pad : pad + T] != big[0, 0]).all()

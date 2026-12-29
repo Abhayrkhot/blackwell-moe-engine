@@ -1,0 +1,2 @@
+{"key": {"suite": "tests"}, "build": "8f9f391e6df9", "error": "AssertionError: {'passed': 568, 'skipped': 9, 'failed': 1} ['tests/test_moe.py::test_tuner']", "row_s": 37.7}
+{"key": {"suite": "tests"}, "build": "9dfd14932c64", "passed": 579, "skipped": 9, "row_s": 37.85}

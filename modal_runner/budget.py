@@ -57,8 +57,11 @@ def reserve(stage: str, timeout_s: int, gpu: str = "B300") -> dict:
 
 
 def settle(d: dict, wall_s: float, ok: bool):  # wall_s: billed container seconds
-    usd = wall_s * rate(d["runs"][-1]["gpu"])
-    d["runs"][-1].update(wall_s=round(wall_s, 1), cost=round(usd, 4), ok=ok)
+    mine = d["runs"][-1]
+    d = load()  # another run may have started since
+    run = next(r for r in d["runs"] if (r["stage"], r.get("gpu"), r["start"]) == (mine["stage"], mine["gpu"], mine["start"]))
+    usd = wall_s * rate(run["gpu"])
+    run.update(wall_s=round(wall_s, 1), cost=round(usd, 4), ok=ok)
     save(d)
     print(f"budget: run took {wall_s:.0f}s, about ${usd:.2f}; total ${spent(d):.2f} of ${d['cap']:.2f}")
 

@@ -20,7 +20,7 @@ python3 scripts/report.py                                               # rebuil
 ## Build and test (no Modal credit)
 
 ```bash
-scripts/build.sh       # compile for sm_103a on the box
+scripts/build.sh       # compile for sm_100a and sm_103a on the box
 scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 ```
 
@@ -36,8 +36,14 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - [x] Leftovers: cuDNN baseline (`vs_cudnn`), skewed experts, PyTorch loop, quantizer latency (`stages`), CI file
 - [x] Phase 7: 36 block workloads, 385 kernel correctness configurations, plots and report (`docs/RESULTS.md`)
 
-Not done: B200/SM100 and multi-GPU are out of scope, no real model was
-evaluated, and Compute Sanitizer covered only the quantize, routing and block-logic kernels (on the box GPU, 0 errors).
+- [x] Real model: Qwen3-30B-A3B, perplexity, MMLU and speed (`model`; weights fetched by `modal_runner/fetch.py`)
+- [x] FlashInfer comparison, both backends (`vs_flashinfer`)
+- [x] Small batches: benchmark mistake fixed, shorter-K kernels added (`cold`, `vs_cudnn`)
+- [x] Compute Sanitizer on the B300, with planted bugs as controls (`sanitize`)
+- [x] B200 (`suite`, `final`) and two-GPU expert parallelism (`multi`, `scripts/stage.sh multi 200 B300:2`)
+
+Open: FlashInfer's TensorRT-LLM kernels are faster in NVFP4 at every size, most at one token and at 8,192 tokens. Not tested:
+more than two GPUs, two B200s, a real serving engine, calibrated NVFP4 weights.
 
 ## Notes
 
@@ -100,3 +106,14 @@ showed why: writing the output took 140 us (NVFP4) and 220 to 420 us (BF16) howe
 - Tried and dropped: larger SM clusters as the main fix (a few percent), swapped 256-wide tiles (slower).
 - Bug fixed: with overlap, the first call in a process failed unless a plain call had run before it.
 - Still open: with a cold cache cuDNN is faster on small NVFP4 batches, and in BF16 at large K.
+
+Later correction: most of the cold small-batch gap was the benchmark recomputing `alpha` inside our timed region (about 10 us).
+
+## Phase 8: small batches, FlashInfer, a real model (2026-12-29)
+
+- CUTLASS fixes the K tile of the B300-only NVFP4 kernels at 768. The plain NVFP4 kernels use 256, start sooner, and run on
+  both GPUs: 37 to 32 us for 64 experts, 2048 x 1024, 512 rows, cold cache. They won most small workloads in the tuner.
+- Tried and dropped: a swapped one-SM variant of them (slower everywhere). Writing arguments costs almost nothing.
+- cuDNN's first plan raises an illegal instruction when every expert has exactly one row (64 experts). Ours are fine.
+- `memcheck` does not see writes through TMA: a deliberate overrun went unnoticed. Guard rows in `tests/test_kernels.py` cover it.
+- tokenizers 1.0 removed `Tokenizer.encode`; the image pins 0.22.2.

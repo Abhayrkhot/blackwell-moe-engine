@@ -17,7 +17,8 @@ class MoEEngine:
     the previous one finishes (needs SM90 or later). Default: wherever it was measured to help.
     kernel is one name, an (up, down) pair, or "auto" / "auto-bf16": the best measured choice for the batch size,
     from bmoe.tune's cache (a rule of thumb until `tune` has run).
-    Scratch buffers belong to the engine and are reused. Calls from another CUDA stream first wait for the last one.
+    Scratch buffers belong to the engine and are reused; share=engine uses that engine's instead, for layers of the same
+    shape that run one after another on one stream. Calls from another CUDA stream first wait for the last one.
     Capturing a CUDA graph: call once eagerly at that size first, keep the engine alive as long as the
     graph, and do not replay on one stream while calling the engine on another.
     Expert parallelism: give each GPU its own experts' weights, `first` (the id of its first expert) and `group` (a
@@ -26,7 +27,8 @@ class MoEEngine:
     `gemm` replaces the kernel in tests, so the block's logic can be checked without a Blackwell GPU.
     """
 
-    def __init__(self, w_up, w_down, kernel="auto", gemm=grouped_gemm, fused=True, overlap=None, first=None, group=None, experts=None, **opts):
+    def __init__(self, w_up, w_down, kernel="auto", gemm=grouped_gemm, fused=True, overlap=None, first=None, group=None, experts=None,
+                 share=None, **opts):
         self.E, two_i, self.H = w_up.shape
         self.I = two_i // 2
         if w_down.shape != (self.E, self.H, self.I):
@@ -42,8 +44,9 @@ class MoEEngine:
         self.kernel, self.gemm, self.opts, self.plans = kernel, gemm, opts, {}
         self.up = quantize_weights(w_up) if self.fp4 else w_up
         self.down = quantize_weights(w_down) if self.fp4 else w_down
-        self.ws = Workspace(), Workspace()
-        self.fused, self.buf, self.held, self.stream = fused, None, [], None
+        self.scratch = share.scratch if share else dict(ws=(Workspace(), Workspace()), buf=None)
+        self.ws = self.scratch["ws"]
+        self.fused, self.held, self.stream = fused, [], None
         can = torch.cuda.get_device_capability(w_up.device) >= (9, 0)
         self.can_overlap, self.overlap = can, overlap
         dev = w_up.device
@@ -83,7 +86,8 @@ class MoEEngine:
 
     def _buffers(self, S, dev):
         capturing = torch.cuda.is_current_stream_capturing()
-        if self.buf is None or self.buf["S"] < S:
+        buf = self.scratch["buf"]
+        if buf is None or buf["S"] < S:
             if capturing:
                 raise RuntimeError(f"run the engine once with {S} token rows before capturing a graph")
             def e(*n, t=torch.bfloat16):
@@ -96,10 +100,10 @@ class MoEEngine:
                          qh=e(S, self.I // 2, t=u8), sh=e(pad * (self.I // 16), t=u8), ih=e(S, t=torch.float32))
             else:
                 b.update(x=e(S, self.H), h=e(S, self.I))
-            self.buf = b
-        if capturing and not any(h is self.buf for h in self.held):
-            self.held.append(self.buf)  # the graph keeps using these addresses even if the engine grows later
-        return self.buf
+            buf = self.scratch["buf"] = b
+        if capturing and not any(h is buf for h in self.held):
+            self.held.append(buf)  # the graph keeps using these addresses even if the engine grows later
+        return buf
 
     def _fused(self, x, ids, probs):
         S, H, I, E = ids.numel(), self.H, self.I, self.E

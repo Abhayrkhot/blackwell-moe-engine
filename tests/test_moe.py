@@ -144,6 +144,18 @@ def test_engine_reuse():
     assert torch.equal(eng(*a), ya)
 
 
+def test_shared_scratch():
+    """Two layers on the same scratch memory answer as if each had its own."""
+    a = small_engine()
+    torch.manual_seed(1)
+    b = small_engine()
+    torch.manual_seed(1)
+    b2 = small_engine(share=a)
+    x, y = small_batch(40), small_batch(300)
+    want = [a(*x), b(*x), a(*y), b(*y)]
+    assert all(torch.equal(e(*t), w) for e, t, w in zip((a, b2, a, b2), (x, x, y, y), want))
+
+
 def test_engine_bad_inputs():
     eng = small_engine()
     x, ids, p = small_batch(8)
@@ -168,8 +180,7 @@ def test_expert_parallel_shares_add_up(kernel, cut, T):
     total = torch.zeros_like(whole)
     for lo, hi in zip(cut, cut[1:]):
         eng = MoEEngine(up[lo:hi], dn[lo:hi], kernel, gemm=ref_gemm, first=lo, experts=E)
-        eng._buffers(T * 2, "cuda")
-        for v in eng.buf.values():
+        for v in eng._buffers(T * 2, "cuda").values():
             if torch.is_tensor(v):
                 v.view(torch.uint8).fill_(255)  # NaN wherever a row is read that nobody wrote
         total += eng(*b).float()
@@ -204,11 +215,12 @@ def test_tuner(tmp_path, monkeypatch):
     monkeypatch.setattr(tune, "PATH", tmp_path / "t.json")
     tune.reload()
     cost = {c["kernel"]: 2.0 for c in tune.candidates("fp4")}
-    cost["fp4_1sm_n192"] = 1.0
+    win = tune.candidates("fp4")[-1]["kernel"]
+    cost[win] = 1.0
     r = tune.tune("fp4", [100, 60], 256, 128, measure=lambda c, n: cost[c["kernel"]])
-    assert r["config"]["kernel"] == "fp4_1sm_n192" and r["default_ms"] == 2.0
+    assert r["config"]["kernel"] == win and r["default_ms"] == 2.0
     tune.reload()
-    assert tune.lookup("fp4", 2, 200, 256, 128)["kernel"] == "fp4_1sm_n192"
+    assert tune.lookup("fp4", 2, 200, 256, 128)["kernel"] == win
     assert tune.lookup("fp4", 2, 200 * 64, 256, 128) == tune.default("fp4", 2, 200 * 64, 128)
     monkeypatch.setattr(tune, "_software", lambda: "other")
     tune.reload()
