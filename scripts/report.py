@@ -281,7 +281,7 @@ def plots():
               [(n, col, [c[(p, *s, v)] for v in S]) for n, col, p in (("BF16", orange, "bf16"), ("NVFP4", blue, "fp4"))], False)
         x.set_xlabel("token rows")
     ax[0].set_ylabel("cuDNN time / our time")
-    ax[0].text(0, 1.01, "level with cuDNN 1.0", color=soft, fontsize=9, va="bottom")
+    ax[0].text(3, 1.005, "level with cuDNN", color=soft, fontsize=9, va="bottom", ha="right")
     save(fig, ax, "cudnn", "Grouped GEMM against cuDNN, cold cache, even routing (higher: ours is faster)")
 
 
