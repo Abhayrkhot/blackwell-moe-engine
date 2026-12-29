@@ -12,6 +12,7 @@ B300 = 0.002497             # USD per second, modal.com/pricing 2026-12-28
 CPU, MEM = 0.0000131, 0.00000222  # per core-second, per GiB-second
 CORES, GIB = 4, 32
 RATE = B300 + CORES * CPU + GIB * MEM
+START_S = 30                # assumed billed container start and idle time per run
 OVERHEAD_S = 90             # container start and shutdown that the timeout does not cover
 
 
@@ -50,7 +51,7 @@ def reserve(stage: str, timeout_s: int) -> dict:
     return d
 
 
-def settle(d: dict, wall_s: float, ok: bool):
+def settle(d: dict, wall_s: float, ok: bool):  # wall_s: billed container seconds
     d["runs"][-1].update(wall_s=round(wall_s, 1), cost=round(wall_s * RATE, 4), ok=ok)
     save(d)
     print(f"budget: run took {wall_s:.0f}s, about ${wall_s * RATE:.2f}; total ${spent(d):.2f} of ${d['cap']:.2f}")

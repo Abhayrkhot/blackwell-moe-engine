@@ -38,7 +38,7 @@ __device__ uint32_t enc_e2m1(float v) {
 
 // One thread per block of 16 values.
 template <class T>
-__global__ void quantize_kernel(const T* x, long rows, int K, const int* sf_row, const float* gscale,
+__global__ void quantize_kernel(const T* x, const int* xrow, long rows, int K, const int* sf_row, const float* gscale,
                                 const int* gidx, uint8_t* q, uint8_t* sf) {
   const int S = K / 16;
   const long i = long(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -46,7 +46,7 @@ __global__ void quantize_kernel(const T* x, long rows, int K, const int* sf_row,
   const long r = i / S;
   const int s = int(i % S);
   const float g = gscale[gidx ? gidx[r] : 0];
-  const T* p = x + r * K + s * 16;
+  const T* p = x + (xrow ? long(xrow[r]) : r) * K + s * 16;  // optional gather, so routing needs no copy
   float v[16], m = 0.f;
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
@@ -67,15 +67,15 @@ __global__ void quantize_kernel(const T* x, long rows, int K, const int* sf_row,
 
 }  // namespace
 
-void quantize(const void* x, bool bf16, long rows, int K, const int* sf_row, const float* gscale, const int* gidx,
+void quantize(const void* x, const int* xrow, bool bf16, long rows, int K, const int* sf_row, const float* gscale, const int* gidx,
               void* q, void* sf, cudaStream_t st) {
   if (rows == 0) return;
   const unsigned blocks = unsigned((rows * (K / 16) + 255) / 256);
   if (bf16)
-    quantize_kernel<uint16_t><<<blocks, 256, 0, st>>>((const uint16_t*)x, rows, K, sf_row, gscale, gidx, (uint8_t*)q,
+    quantize_kernel<uint16_t><<<blocks, 256, 0, st>>>((const uint16_t*)x, xrow, rows, K, sf_row, gscale, gidx, (uint8_t*)q,
                                                       (uint8_t*)sf);
   else
-    quantize_kernel<float><<<blocks, 256, 0, st>>>((const float*)x, rows, K, sf_row, gscale, gidx, (uint8_t*)q,
+    quantize_kernel<float><<<blocks, 256, 0, st>>>((const float*)x, xrow, rows, K, sf_row, gscale, gidx, (uint8_t*)q,
                                                    (uint8_t*)sf);
 }
 

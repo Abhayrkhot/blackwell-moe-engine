@@ -2,6 +2,7 @@
 #include <torch/extension.h>
 #include "gemm.h"
 #include "quantize.h"
+#include "routing.h"
 
 namespace bme {
 std::vector<const GemmKernelBase*>& registry() {
@@ -76,9 +77,10 @@ static void grouped_gemm(const std::string& name, const Tensor& a, const OptT& a
 }
 
 static void quantize(const Tensor& x, const Tensor& sf_row, const Tensor& gscale, const OptT& gidx, Tensor q,
-                     Tensor sf) {
+                     Tensor sf, const OptT& xrow) {
   TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "x must be a contiguous [rows, K] tensor");
-  const int64_t rows = x.size(0), K = x.size(1);
+  const int64_t rows = xrow ? xrow->numel() : x.size(0), K = x.size(1);
+  if (xrow) need(*xrow, "xrow", at::kInt, rows, x.device());
   TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
   TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kFloat, "x must be bf16 or fp32");
   need(sf_row, "sf_row", at::kInt, rows, x.device());
@@ -86,9 +88,42 @@ static void quantize(const Tensor& x, const Tensor& sf_row, const Tensor& gscale
   if (gidx) need(*gidx, "gidx", at::kInt, rows, x.device());
   need(q, "q", at::kByte, rows * K / 2, x.device());
   need(sf, "sf", at::kByte, rows * (K / 16), x.device());
-  bme::quantize(x.data_ptr(), x.scalar_type() == at::kBFloat16, rows, K, sf_row.data_ptr<int>(),
+  bme::quantize(x.data_ptr(), xrow ? xrow->data_ptr<int>() : nullptr, x.scalar_type() == at::kBFloat16, rows, K, sf_row.data_ptr<int>(),
                 gscale.data_ptr<float>(), gidx ? gidx->data_ptr<int>() : nullptr, q.data_ptr(), sf.data_ptr(),
                 c10::cuda::getCurrentCUDAStream(x.device().index()));
+}
+
+static cudaStream_t stream(const Tensor& t) { return c10::cuda::getCurrentCUDAStream(t.device().index()); }
+
+static std::vector<Tensor> route(const Tensor& ids, const Tensor& w, int64_t E) {
+  TORCH_CHECK(ids.dim() == 2 && w.sizes() == ids.sizes(), "ids and weights must be [T, topk]");
+  TORCH_CHECK(E >= 1 && E <= bme::kMaxExperts, "1 to ", bme::kMaxExperts, " experts");
+  const int64_t n = ids.numel();
+  need(ids, "ids", at::kInt, n, ids.device());
+  need(w, "weights", at::kFloat, n, ids.device());
+  Tensor off = at::zeros({E + 1}, ids.options()), ord = at::empty({n}, ids.options());
+  Tensor rows = at::empty({n}, ids.options()), sw = at::empty({n}, w.options());
+  if (n) {
+    Tensor hist = at::empty({bme::route_blocks(n) * E}, ids.options());
+    bme::route(ids.data_ptr<int>(), w.data_ptr<float>(), n, E, ids.size(1), hist.data_ptr<int>(), off.data_ptr<int>(),
+               ord.data_ptr<int>(), rows.data_ptr<int>(), sw.data_ptr<float>(), stream(ids));
+  }
+  return {off, ord, rows, sw};
+}
+
+// Expert outputs in sorted order -> weighted sum per token.
+static Tensor gather_tokens(const Tensor& o, const Tensor& order, const Tensor& w, int64_t topk) {
+  const int64_t S = o.size(0), H = o.size(1);
+  need(o, "o", at::kBFloat16, S * H, o.device());
+  need(order, "order", at::kInt, S, o.device());
+  need(w, "w", at::kFloat, S, o.device());
+  TORCH_CHECK(H % 8 == 0 && S % topk == 0, "bad shape");
+  Tensor tmp = at::empty({S, H}, o.options()), y = at::empty({S / topk, H}, o.options());
+  if (S) {
+    bme::scatter_rows(o.data_ptr(), order.data_ptr<int>(), w.data_ptr<float>(), tmp.data_ptr(), S, H, stream(o));
+    bme::combine(tmp.data_ptr(), y.data_ptr(), S / topk, topk, H, stream(o));
+  }
+  return y;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -100,5 +135,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("workspace_bytes", &workspace_bytes);
   m.def("grouped_gemm", &grouped_gemm);
   m.def("quantize", &quantize);
+  m.def("route", &route);
+  m.def("gather_tokens", &gather_tokens);
   m.def("sf_offset", &bme::sf_offset);  // CUTLASS's own layout, for tests
 }

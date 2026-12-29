@@ -33,6 +33,10 @@ class QTensor:
 class Groups:
     """Token rows per expert. Prefix sums live on the GPU; every scale block is padded per expert."""
 
+    @classmethod
+    def from_offsets(cls, offsets):
+        return cls(offsets.diff())
+
     def __init__(self, counts: torch.Tensor):
         counts = counts.to(torch.int32)
         zero = counts.new_zeros(1)
@@ -61,19 +65,19 @@ def quantize_weights(w: torch.Tensor) -> QTensor:
     rows = (e[:, None] * pad128(N) + n[None]).reshape(-1).contiguous()
     q = torch.empty(E, N, K // 2, dtype=torch.uint8, device=dev)
     sf = torch.zeros(E * pad128(N) * (K // 16), dtype=torch.uint8, device=dev)
-    _C.quantize(w.reshape(E * N, K), rows, g, e.repeat_interleave(N).contiguous(), q, sf)
+    _C.quantize(w.reshape(E * N, K), rows, g, e.repeat_interleave(N).contiguous(), q, sf, None)
     return QTensor(q, sf, g)
 
 
-def quantize_tokens(x: torch.Tensor, groups: Groups) -> QTensor:
-    """[T, K] tokens already grouped by expert -> NVFP4 with one global scale."""
-    T, K = x.shape
+def quantize_tokens(x: torch.Tensor, groups: Groups, rows: torch.Tensor | None = None) -> QTensor:
+    """Tokens grouped by expert -> NVFP4 with one global scale. `rows` gathers x[rows] on the fly."""
+    T, K = (x.shape[0] if rows is None else rows.numel()), x.shape[1]
     g = _gscale(x.abs().amax()).reshape(1) if T else x.new_ones(1).float()
     q = torch.empty(T, K // 2, dtype=torch.uint8, device=x.device)
     # Upper bound that needs no device sync: every expert pads by at most 127 rows.
     sf = torch.empty((T + 127 * groups.E + 127) // 128 * 128 * (K // 16), dtype=torch.uint8, device=x.device)
     if T:
-        _C.quantize(x, groups.sf_rows(T), g, None, q, sf)
+        _C.quantize(x, groups.sf_rows(T), g, None, q, sf, rows)
     return QTensor(q, sf, g)
 
 

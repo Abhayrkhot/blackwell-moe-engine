@@ -7,6 +7,7 @@ import torch
 import bmoe
 from bench.common import Rows, counts_for, timed
 from bmoe import ref
+from bmoe.moe import MoEEngine, moe_loop
 
 R = Rows()
 SMI = "name,driver_version,memory.total,clocks.max.sm,power.limit"
@@ -69,6 +70,22 @@ def speed(kernel, T, E, N, K, skew, reuse):
     return r
 
 
+def block(kernel, T, topk, E, H, I):
+    """Whole MoE forward against the per-expert BF16 loop: accuracy and time."""
+    torch.manual_seed(0)
+    x = torch.randn(T, H, device="cuda", dtype=torch.bfloat16)
+    up = torch.randn(E, 2 * I, H, device="cuda", dtype=torch.bfloat16) / H**0.5
+    dn = torch.randn(E, H, I, device="cuda", dtype=torch.bfloat16) / I**0.5
+    ids = torch.rand(T, E, device="cuda").topk(topk, 1).indices.int()
+    p = torch.softmax(torch.randn(T, topk, device="cuda"), 1)
+    eng = MoEEngine(up, dn, kernel)
+    y, want = eng(x, ids, p).float(), moe_loop(x, ids, p, up, dn).float()
+    r = timed(lambda: eng(x, ids, p))
+    r["loop_ms"] = timed(lambda: moe_loop(x, ids, p, up, dn), warmup=1, iters=3)["ms"]
+    r["err_vs_bf16_loop"] = ((y - want).norm() / want.norm()).item()
+    return r
+
+
 R.run(dict(step="device"), device)
 for k in bmoe.kernels():
     for name, counts, N, K in [
@@ -81,4 +98,7 @@ for T, E, N, K in [(4096, 8, 4096, 4096), (4096, 64, 2048, 2048), (512, 64, 2048
         for reuse in (False, True):
             R.run(dict(step="speed", kernel=k, T=T, E=E, N=N, K=K, skew=0, reuse=reuse),
                   lambda: speed(k, T, E, N, K, 0, reuse))
+for k in ("bf16_1sm_n256", "bf16_2sm_n256", "fp4_1sm_n256", "fp4_2sm_n256"):
+    for T, topk, E, H, I in [(64, 8, 64, 2048, 1024), (2048, 8, 64, 2048, 1024)]:
+        R.run(dict(step="block", kernel=k, T=T, topk=topk, E=E, H=H, I=I), lambda: block(k, T, topk, E, H, I))
 print("failed rows:", R.failed)

@@ -34,6 +34,7 @@ def run_stage(stage: str, args: list[str], deadline_s: int):
     import subprocess
     import threading
 
+    t0 = time.time()
     vol.reload()
     p = subprocess.Popen(["python", "-m", f"bench.{stage}", "--out", f"/results/{stage}.jsonl", "--deadline",
                           str(deadline_s), *args], cwd="/root/work", stdout=subprocess.PIPE,
@@ -51,20 +52,22 @@ def run_stage(stage: str, args: list[str], deadline_s: int):
     stop.set()
     vol.commit()
     f = pathlib.Path(f"/results/{stage}.jsonl")
-    return code, f.read_text() if f.exists() else ""
+    return code, f.read_text() if f.exists() else "", time.time() - t0
 
 
 @app.local_entrypoint()
 def main(stage: str, timeout: int = 240, args: str = ""):
     d = budget.reserve(stage, timeout)
-    t, ok = time.time(), False
+    # Queueing for a GPU is free, so cost uses the container's own clock. If the run dies before
+    # reporting, the ledger keeps its worst case.
     try:
         # the bench stops itself 20 s before the hard kill, so the last commit always lands
-        code, text = run_stage.with_options(timeout=timeout).remote(stage, args.split(), timeout - 20)
-        ok = code == 0
+        code, text, gpu_s = run_stage.with_options(timeout=timeout).remote(stage, args.split(), timeout - 20)
         if text:
             (ROOT / "results").mkdir(exist_ok=True)
             (ROOT / f"results/{stage}.jsonl").write_text(text)
         print("exit code", code, "rows", text.count("\n"))
-    finally:
-        budget.settle(d, time.time() - t, ok)
+        budget.settle(d, gpu_s + budget.START_S, code == 0)
+    except BaseException:
+        print("run did not finish: recover its rows with  modal volume get bme-results", f"{stage}.jsonl results/")
+        raise

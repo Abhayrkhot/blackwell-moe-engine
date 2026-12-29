@@ -1,0 +1,17 @@
+{
+ "cap": 12.75,
+ "month": "2026-12",
+ "start_metered": 16.86031434,
+ "runs": [
+  {
+   "stage": "smoke",
+   "start": "2026-12-28 22:47:11",
+   "timeout_s": 240,
+   "worst": 0.8647,
+   "wall_s": 894.9,
+   "cost": 0.0,
+   "ok": false,
+   "note": "cancelled in the B300 queue; no container started"
+  }
+ ]
+}
