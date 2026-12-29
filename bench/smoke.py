@@ -1,0 +1,84 @@
+"""First B300 session: identify the device, prove NVFP4 is correct, record baselines."""
+
+import subprocess
+
+import torch
+
+import bmoe
+from bench.common import Rows, counts_for, timed
+from bmoe import ref
+
+R = Rows()
+SMI = "name,driver_version,memory.total,clocks.max.sm,power.limit"
+
+
+def device():
+    p = torch.cuda.get_device_properties(0)
+    smi = subprocess.run(["nvidia-smi", f"--query-gpu={SMI}", "--format=csv,noheader"], capture_output=True, text=True)
+    assert (p.major, p.minor) == (10, 3), f"not SM103: {p}"
+    return dict(cc=f"{p.major}.{p.minor}", sms=p.multi_processor_count, smi=smi.stdout.strip(),
+                torch=torch.__version__, cuda=torch.version.cuda, kernels=bmoe.kernels())
+
+
+def setup(kernel, counts, N, K, seed=0):
+    g = torch.Generator("cuda").manual_seed(seed)
+    E, T = len(counts), sum(counts)
+    a = torch.randn(T, K, device="cuda", generator=g, dtype=torch.bfloat16)
+    w = torch.randn(E, N, K, device="cuda", generator=g, dtype=torch.bfloat16) / K**0.5
+    gr = bmoe.Groups(torch.tensor(counts, device="cuda"))
+    qa, qw = (bmoe.quantize_tokens(a, gr), bmoe.quantize_weights(w)) if kernel.startswith("fp4") else (a, w)
+    # sentinel: rows the kernel forgets to write stay huge
+    out = torch.full((T, N), 1e9, device="cuda", dtype=torch.bfloat16)
+    return a, w, gr, qa, qw, out
+
+
+def correct(kernel, counts, N, K, **kw):
+    a, w, gr, qa, qw, out = setup(kernel, counts, N, K)
+    ws = bmoe.Workspace()
+    bmoe.grouped_gemm(kernel, qa, qw, gr, N, K, out=out, ws=ws, **kw)
+    first = out.clone()
+    out.fill_(1e9)
+    bmoe.grouped_gemm(kernel, qa, qw, gr, N, K, out=out, ws=ws, reuse=True, **kw)
+    same = bool(torch.equal(first, out))
+    fp4 = kernel.startswith("fp4")
+    da = ref.decode(qa.q, qa.sf, gr.sf_rows(len(a)), K) / qa.gscale if fp4 else a.float()
+    n = torch.arange(N, device="cuda")
+    worst, exact, r0 = 0.0, 0.0, 0
+    for e, c in enumerate(counts):
+        if c:
+            dw = ref.decode(qw.q[e], qw.sf, e * bmoe.pad128(N) + n, K) / qw.gscale[e] if fp4 else w[e].float()
+            want = da[r0:r0 + c] @ dw.T
+            full = a[r0:r0 + c].float() @ w[e].float().T
+            got = first[r0:r0 + c].float()
+            worst = max(worst, ((got - want).norm() / want.norm()).item())
+            exact = max(exact, ((got - full).norm() / full.norm()).item())
+        r0 += c
+    row = dict(ok=worst < 5e-3 and same, err_vs_ref=worst, err_vs_fp32=exact, reuse_identical=same)
+    if not row["ok"]:
+        raise AssertionError(row)
+    return row
+
+
+def speed(kernel, T, E, N, K, skew, reuse):
+    counts = counts_for(T, E, skew)
+    *_, gr, qa, qw, out = setup(kernel, counts, N, K)
+    ws = bmoe.Workspace()
+    al = (1.0 / qa.gscale / qw.gscale) if kernel.startswith("fp4") else torch.ones(E, device="cuda")
+    r = timed(lambda: bmoe.grouped_gemm(kernel, qa, qw, gr, N, K, out=out, ws=ws, alpha=al, reuse=reuse))
+    r["tflops"] = round(2.0 * T * N * K / r["ms"] / 1e9, 1)
+    return r
+
+
+R.run(dict(step="device"), device)
+for k in bmoe.kernels():
+    for name, counts, N, K in [
+        ("even", [128] * 4, 256, 768), ("odd", [1, 130, 7, 300], 512, 1024), ("empty", [0, 64, 0, 33, 0], 1000, 2048),
+        ("tiny", [1] * 32, 2048, 2048), ("wide", [513, 100], 4096, 7168),
+    ]:
+        R.run(dict(step="correct", kernel=k, case=name), lambda: correct(k, counts, N, K))
+for T, E, N, K in [(4096, 8, 4096, 4096), (4096, 64, 2048, 2048), (512, 64, 2048, 2048), (128, 128, 2048, 2048)]:
+    for k in bmoe.kernels():
+        for reuse in (False, True):
+            R.run(dict(step="speed", kernel=k, T=T, E=E, N=N, K=K, skew=0, reuse=reuse),
+                  lambda: speed(k, T, E, N, K, 0, reuse))
+print("failed rows:", R.failed)
