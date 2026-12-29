@@ -2,11 +2,17 @@
 #include <cuda_runtime.h>
 namespace bme {
 constexpr int kMaxExperts = 512;
-inline int route_blocks(int n) { return (n + 4095) / 4096; }  // hist needs route_blocks(n) * E ints
+// Pairs per block in the histogram and scatter passes. A block works through its chunk 256 pairs at a time, and the
+// scan reads one row per block, so aim for at most 32 blocks with short chunks.
+inline int route_chunk(int n) {
+  const int c = (n / 32 + 256) / 256 * 256;
+  return c < 4096 ? c : 4096;
+}
+inline int route_blocks(int n) { return (n + route_chunk(n) - 1) / route_chunk(n); }  // hist needs route_blocks(n) * E ints
 void route(const int* ids, const float* w, int n, int E, int topk, int* hist, int* offsets, int* order, int* a_rows,
            float* sorted_w, int* pad, int* sf_row, int* inverse, cudaStream_t st);
 void combine_sorted(const void* o, const int* inverse, const float* scale, void* y, int T, int topk, int H,
-                    cudaStream_t st);
+                    bool pdl, cudaStream_t st);
 void scatter_rows(const void* in, const int* order, const float* w, void* out, int rows, int H, cudaStream_t st);
 void combine(const void* out, void* y, int T, int topk, int H, cudaStream_t st);
 }  // namespace bme

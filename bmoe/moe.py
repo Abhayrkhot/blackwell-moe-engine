@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from . import Groups, QTensor, Workspace, _C, grouped_gemm, quantize_tokens, quantize_weights
+from . import Groups, QTensor, Workspace, _C, grouped_gemm, quantize_tokens, quantize_weights, tune
 
 
 class MoEEngine:
@@ -13,27 +13,61 @@ class MoEEngine:
     w_up [E, 2I, H] holds gate rows then up rows; w_down [E, H, I]. Weights are quantized once, here.
     fused=True runs each stage between the GEMMs as one kernel, with a global scale per token row.
     fused=False is the first version (one small kernel per operation), kept as the ablation baseline.
-    Scratch buffers are reused between calls, so use one engine per CUDA stream.
+    overlap=True writes both GEMMs' arguments right after routing and lets every later kernel start its setup while
+    the previous one finishes (needs SM90 or later). Default: only for small batches, where it helps.
+    kernel is one name, an (up, down) pair, or "auto" / "auto-bf16": the best measured choice for the batch size,
+    from bmoe.tune's cache (a rule of thumb until `tune` has run).
+    Scratch buffers belong to the engine and are reused. Calls from another CUDA stream first wait for the last one.
+    Capturing a CUDA graph: call once eagerly at that size first, and keep the engine alive as long as the graph.
     `gemm` replaces the kernel in tests, so the block's logic can be checked without a Blackwell GPU.
     """
 
-    def __init__(self, w_up, w_down, kernel="fp4_2sm_n256", gemm=grouped_gemm, fused=True, **opts):
+    def __init__(self, w_up, w_down, kernel="fp4_2sm_n256", gemm=grouped_gemm, fused=True, overlap=None, **opts):
         self.E, two_i, self.H = w_up.shape
         self.I = two_i // 2
         if w_down.shape != (self.E, self.H, self.I):
             raise ValueError(f"w_down must be {(self.E, self.H, self.I)}, got {tuple(w_down.shape)}")
-        self.fp4, self.kernel, self.gemm, self.opts = kernel.startswith("fp4"), kernel, gemm, opts
+        self.auto = kernel.startswith("auto") if isinstance(kernel, str) else False
+        self.fp4 = kernel != "auto-bf16" if self.auto else (kernel if isinstance(kernel, str) else kernel[0])[:3] == "fp4"
+        self.kernel, self.gemm, self.opts, self.plans = kernel, gemm, opts, {}
         self.up = quantize_weights(w_up) if self.fp4 else w_up
         self.down = quantize_weights(w_down) if self.fp4 else w_down
         self.ws = Workspace(), Workspace()
-        self.fused, self.buf = fused, None
+        self.fused, self.buf, self.held, self.stream = fused, None, [], None
+        can = torch.cuda.get_device_capability(w_up.device) >= (9, 0)
+        self.can_overlap, self.overlap = can, overlap
         dev = w_up.device
         one = torch.ones(self.E, device=dev)
         # row scales are undone after the GEMM, so alpha only has to undo the weights' scales
         self.alpha = (1 / self.up.gscale, 1 / self.down.gscale) if self.fp4 else (one, one)
 
+    def plan(self, S):
+        """(up options, down options, overlap) for S token rows. Host only: never looks at the routing."""
+        if S not in self.plans:
+            if self.auto:
+                p = "fp4" if self.fp4 else "bf16"
+                up, dn = tune.lookup(p, self.E, S, 2 * self.I, self.H), tune.lookup(p, self.E, S, self.H, self.I)
+            else:
+                k = (self.kernel,) * 2 if isinstance(self.kernel, str) else self.kernel
+                up, dn = dict(self.opts, kernel=k[0]), dict(self.opts, kernel=k[1])
+            # measured on a B300: overlap saves 3 to 10% up to about 4,096 rows, then costs up to 3%
+            lap = S <= 4096 if self.overlap is None else self.overlap
+            self.plans[S] = up, dn, lap and self.can_overlap
+        return self.plans[S]
+
+    def tune(self, x, ids, probs, **kw):
+        """Measure the kernels on this routing, cache the winners, and use them for this batch size."""
+        off = _C.route(ids.to(torch.int32).contiguous(), probs.float().contiguous(), self.E)[0]
+        counts, p = off.diff().tolist(), "fp4" if self.fp4 else "bf16"
+        r = [tune.tune(p, counts, N, K, **kw) for N, K in ((2 * self.I, self.H), (self.H, self.I))]
+        self.plans.clear()
+        return r
+
     def _buffers(self, S, dev):
-        if self.buf is None or self.buf["S"] != S:
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self.buf is None or self.buf["S"] < S:
+            if capturing:
+                raise RuntimeError(f"run the engine once with {S} token rows before capturing a graph")
             def e(*n, t=torch.bfloat16):
                 return torch.empty(*n, dtype=t, device=dev)
 
@@ -45,44 +79,67 @@ class MoEEngine:
             else:
                 b.update(x=e(S, self.H), h=e(S, self.I))
             self.buf = b
+        if capturing and not any(h is self.buf for h in self.held):
+            self.held.append(self.buf)  # the graph keeps using these addresses even if the engine grows later
         return self.buf
 
     def _fused(self, x, ids, probs):
         S, H, I, E = ids.numel(), self.H, self.I, self.E
         ids, probs = ids.to(torch.int32).contiguous(), probs.float().contiguous()
-        off, _, rows, sw, pad, sfr, inv = _C.route(ids, probs, E)
+        off, _, _, sw, pad, sfr, inv = _C.route(ids, probs, E)
         gr = Groups.from_offsets(off, pad)
         b = self._buffers(S, x.device)
+        gu, o = b["gu"][:S], b["o"][:S]
+        ku, kd, lap = self.plan(S)
+        n = ("qx", "qh") if self.fp4 else ("x", "h")
+        qx, qh = b[n[0]][:S], b[n[1]][:S]
         if self.fp4:
-            _C.gather_quantize(x, rows, sfr, b["qx"], b["sx"], b["ix"], E)
-            a = QTensor(b["qx"], b["sx"], None)
-        else:
-            _C.gather_bf16(x, rows, b["x"])
-            a = b["x"]
-        kw = dict(reuse=True, **self.opts)
-        self.gemm(self.kernel, a, self.up, gr, 2 * I, H, out=b["gu"], ws=self.ws[0], alpha=self.alpha[0], **kw)
+            qx, qh = QTensor(qx, b["sx"], None), QTensor(qh, b["sh"], None)
+
+        def up(**k):
+            self.gemm(a=qx, w=self.up, groups=gr, N=2 * I, K=H, out=gu, ws=self.ws[0], alpha=self.alpha[0], reuse=True, **ku, **k)
+
+        def down(**k):
+            self.gemm(a=qh, w=self.down, groups=gr, N=H, K=I, out=o, ws=self.ws[1], alpha=self.alpha[1], reuse=True, **kd, **k)
+
+        run = dict(part=2, pdl=True) if lap else {}
+        if lap:
+            up(part=1)
+            down(part=1)
         if self.fp4:
-            _C.swiglu_quantize(b["gu"], b["ix"], sw, sfr, b["qh"], b["sh"], b["ih"], E)
-            h, scale = QTensor(b["qh"], b["sh"], None), b["ih"]
+            _C.gather_quantize(x, inv, sfr, b["qx"], b["sx"], b["ix"], E)
         else:
-            _C.swiglu_bf16(b["gu"], b["h"])
-            h, scale = b["h"], sw
-        self.gemm(self.kernel, h, self.down, gr, H, I, out=b["o"], ws=self.ws[1], alpha=self.alpha[1], **kw)
-        return _C.combine_sorted(b["o"], inv, scale, ids.shape[1])
+            _C.gather_bf16(x, inv, qx)
+        up(**run)
+        if self.fp4:
+            _C.swiglu_quantize(gu, b["ix"], sw, sfr, b["qh"], b["sh"], b["ih"], E, lap)
+        else:
+            _C.swiglu_bf16(gu, qh, lap)
+        down(**run)
+        return _C.combine_sorted(o, inv, b["ih"] if self.fp4 else sw, ids.shape[1], lap)
 
     def __call__(self, x, ids, probs):
+        if x.dim() != 2 or x.shape[1] != self.H or x.dtype != torch.bfloat16:
+            raise ValueError(f"x must be bf16 [T, {self.H}], got {x.dtype} {tuple(x.shape)}")
+        if ids.dim() != 2 or ids.shape[0] != x.shape[0] or probs.shape != ids.shape:
+            raise ValueError(f"ids and probs must both be [{x.shape[0]}, topk]")
+        now = torch.cuda.current_stream(x.device)
+        if self.stream is not None and self.stream != now:
+            now.wait_stream(self.stream)
+        self.stream = now
         if self.fused:
-            return self._fused(x, ids, probs)
+            return self._fused(x.contiguous(), ids, probs)
         S = ids.numel()
+        ku, kd, _ = self.plan(S)
         off, order, rows, sw, *_ = _C.route(ids.to(torch.int32).contiguous(), probs.float().contiguous(), self.E)
         gr = Groups.from_offsets(off)
         a = quantize_tokens(x, gr, rows) if self.fp4 else x[rows]
         gu = x.new_empty(S, 2 * self.I)
-        self.gemm(self.kernel, a, self.up, gr, 2 * self.I, self.H, out=gu, ws=self.ws[0], reuse=True, **self.opts)
+        self.gemm(a=a, w=self.up, groups=gr, N=2 * self.I, K=self.H, out=gu, ws=self.ws[0], reuse=True, **ku)
         h = torch.nn.functional.silu(gu[:, : self.I]) * gu[:, self.I :]
         h = quantize_tokens(h, gr) if self.fp4 else h
         o = x.new_empty(S, self.H)
-        self.gemm(self.kernel, h, self.down, gr, self.H, self.I, out=o, ws=self.ws[1], reuse=True, **self.opts)
+        self.gemm(a=h, w=self.down, groups=gr, N=self.H, K=self.I, out=o, ws=self.ws[1], reuse=True, **kd)
         return _C.gather_tokens(o, order, sw, ids.shape[1])
 
 

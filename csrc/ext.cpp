@@ -21,6 +21,14 @@ static const bme::GemmKernelBase& find(const std::string& n) {
   TORCH_CHECK(false, "unknown kernel ", n);
 }
 
+static void need_blackwell(const at::Device& d) {
+  int major = 0, minor = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d.index());
+  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d.index());
+  TORCH_CHECK(major == 10 && minor == 3, "these kernels need Blackwell Ultra (compute capability 10.3); this GPU is ",
+              major, ".", minor);
+}
+
 static void need(const Tensor& t, const char* n, at::ScalarType ty, int64_t numel, const at::Device& d) {
   TORCH_CHECK(t.is_cuda() && t.device() == d, n, " must be on ", d);
   TORCH_CHECK(t.scalar_type() == ty, n, " must be ", ty, ", got ", t.scalar_type());
@@ -39,10 +47,13 @@ static void grouped_gemm(const std::string& name, const Tensor& a, const OptT& a
                          Tensor out, Tensor ws, int64_t N, int64_t K, int64_t sm_count, int64_t cluster_m,
                          int64_t cluster_n, bool raster_n, bool reuse_init,
                          int64_t min_rows, int64_t max_rows, int64_t part, bool pdl) {
-  const auto& k = find(name);
+  TORCH_CHECK(out.is_cuda(), "out must be on a GPU");
   const auto dev = out.device();
+  need_blackwell(dev);
+  const auto& k = find(name);
   const int64_t E = alpha.numel(), T = out.numel() / N;
-  TORCH_CHECK(N % 8 == 0, "N must be a multiple of 8");
+  TORCH_CHECK(N > 0 && N % 8 == 0, "N must be a positive multiple of 8");
+  TORCH_CHECK(out.numel() % N == 0, "out must hold whole rows of N");
   need(offsets, "offsets", at::kInt, E + 1, dev);
   need(alpha, "alpha", at::kFloat, E, dev);
   need(out, "out", at::kBFloat16, T * N, dev);
@@ -98,6 +109,12 @@ static void quantize(const Tensor& x, const Tensor& sf_row, const Tensor& gscale
                 c10::cuda::getCurrentCUDAStream(x.device().index()));
 }
 
+// The row kernels read and write 16 bytes at a time.
+static void aligned(const Tensor& t, const char* what) {
+  TORCH_CHECK(t.is_contiguous() && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, what,
+              " must be contiguous and start on a 16-byte boundary");
+}
+
 static cudaStream_t stream(const Tensor& t) { return c10::cuda::getCurrentCUDAStream(t.device().index()); }
 
 static std::vector<Tensor> route(const Tensor& ids, const Tensor& w, int64_t E) {
@@ -139,28 +156,33 @@ static int64_t sf_bytes_check(const Tensor& sf, int64_t rows, int64_t E, int64_t
   return rows;
 }
 
-static void gather_quantize(const Tensor& x, const Tensor& xrow, const Tensor& sf_row, Tensor q, Tensor sf, Tensor inv,
-                            int64_t E) {
+// x [T, K] -> expert-sorted NVFP4 rows; inverse [T * topk] is the sorted position of every (token, k).
+static void gather_quantize(const Tensor& x, const Tensor& inverse, const Tensor& sf_row, Tensor q, Tensor sf,
+                            Tensor inv, int64_t E) {
   const auto d = x.device();
-  const int64_t S = xrow.numel(), K = x.size(1);
+  TORCH_CHECK(x.dim() == 2, "x must be [T, K]");
+  const int64_t T = x.size(0), S = inverse.numel(), K = x.size(1);
   TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
+  TORCH_CHECK(T ? S % T == 0 : S == 0, "inverse must hold topk entries per token");
   need(x, "x", at::kBFloat16, 0, d);
-  need(xrow, "xrow", at::kInt, S, d);
+  aligned(x, "x");
+  need(inverse, "inverse", at::kInt, S, d);
   need(sf_row, "sf_row", at::kInt, S, d);
   need(q, "q", at::kByte, S * K / 2, d);
   need(sf, "sf", at::kByte, 0, d);
   need(inv, "inv", at::kFloat, S, d);
   if (sf_bytes_check(sf, S, E, K))
-    bme::gather_quantize(x.data_ptr(), xrow.data_ptr<int>(), S, K, sf_row.data_ptr<int>(), q.data_ptr(), sf.data_ptr(),
-                         inv.data_ptr<float>(), stream(x));
+    bme::gather_quantize(x.data_ptr(), inverse.data_ptr<int>(), T, S / T, K, sf_row.data_ptr<int>(), q.data_ptr(),
+                         sf.data_ptr(), inv.data_ptr<float>(), stream(x));
 }
 
 static void swiglu_quantize(const Tensor& gu, const Tensor& inv, const Tensor& w, const Tensor& sf_row, Tensor q,
-                            Tensor sf, Tensor post, int64_t E) {
+                            Tensor sf, Tensor post, int64_t E, bool pdl) {
   const auto d = gu.device();
   const int64_t S = gu.size(0), I = gu.size(1) / 2;
   TORCH_CHECK(I % 64 == 0, "I must be a multiple of 64");
   need(gu, "gu", at::kBFloat16, 0, d);
+  aligned(gu, "gu");
   need(inv, "inv", at::kFloat, S, d);
   need(w, "w", at::kFloat, S, d);
   need(sf_row, "sf_row", at::kInt, S, d);
@@ -169,34 +191,43 @@ static void swiglu_quantize(const Tensor& gu, const Tensor& inv, const Tensor& w
   need(post, "post", at::kFloat, S, d);
   if (sf_bytes_check(sf, S, E, I))
     bme::swiglu_quantize(gu.data_ptr(), inv.data_ptr<float>(), w.data_ptr<float>(), S, I, sf_row.data_ptr<int>(),
-                         q.data_ptr(), sf.data_ptr(), post.data_ptr<float>(), stream(gu));
+                         q.data_ptr(), sf.data_ptr(), post.data_ptr<float>(), pdl, stream(gu));
 }
 
-static void gather_bf16(const Tensor& x, const Tensor& xrow, Tensor out) {
-  const int64_t S = xrow.numel(), K = x.size(1);
-  TORCH_CHECK(K % 4 == 0, "K must be a multiple of 4");
+static void gather_bf16(const Tensor& x, const Tensor& inverse, Tensor out) {
+  TORCH_CHECK(x.dim() == 2, "x must be [T, K]");
+  const int64_t T = x.size(0), S = inverse.numel(), K = x.size(1);
+  TORCH_CHECK(K % 8 == 0, "K must be a multiple of 8");
+  TORCH_CHECK(T ? S % T == 0 : S == 0, "inverse must hold topk entries per token");
   need(x, "x", at::kBFloat16, 0, x.device());
-  need(xrow, "xrow", at::kInt, S, x.device());
+  aligned(x, "x");
+  aligned(out, "out");
+  need(inverse, "inverse", at::kInt, S, x.device());
   need(out, "out", at::kBFloat16, S * K, x.device());
-  if (S) bme::gather_bf16(x.data_ptr(), xrow.data_ptr<int>(), S, K, out.data_ptr(), stream(x));
+  if (S) bme::gather_bf16(x.data_ptr(), inverse.data_ptr<int>(), T, S / T, K, out.data_ptr(), stream(x));
 }
 
-static void swiglu_bf16(const Tensor& gu, Tensor out) {
+static void swiglu_bf16(const Tensor& gu, Tensor out, bool pdl) {
   const int64_t S = gu.size(0), I = gu.size(1) / 2;
+  TORCH_CHECK(I % 16 == 0, "I must be a multiple of 16");
   need(gu, "gu", at::kBFloat16, 0, gu.device());
+  aligned(gu, "gu");
+  aligned(out, "out");
   need(out, "out", at::kBFloat16, S * I, gu.device());
-  if (S) bme::swiglu_bf16(gu.data_ptr(), S, I, out.data_ptr(), stream(gu));
+  if (S) bme::swiglu_bf16(gu.data_ptr(), S, I, out.data_ptr(), pdl, stream(gu));
 }
 
-static Tensor combine_sorted(const Tensor& o, const Tensor& inverse, const Tensor& scale, int64_t topk) {
+static Tensor combine_sorted(const Tensor& o, const Tensor& inverse, const Tensor& scale, int64_t topk,
+                             bool pdl) {
   const int64_t S = o.size(0), H = o.size(1);
   need(o, "o", at::kBFloat16, S * H, o.device());
   need(inverse, "inverse", at::kInt, S, o.device());
   need(scale, "scale", at::kFloat, S, o.device());
-  TORCH_CHECK(H % 4 == 0 && S % topk == 0, "bad shape");
+  TORCH_CHECK(H % 8 == 0 && topk > 0 && S % topk == 0, "H must be a multiple of 8 and rows of topk");
+  aligned(o, "o");
   Tensor y = at::empty({S / topk, H}, o.options());
   if (S)
-    bme::combine_sorted(o.data_ptr(), inverse.data_ptr<int>(), scale.data_ptr<float>(), y.data_ptr(), S / topk, topk, H,
+    bme::combine_sorted(o.data_ptr(), inverse.data_ptr<int>(), scale.data_ptr<float>(), y.data_ptr(), S / topk, topk, H, pdl,
                         stream(o));
   return y;
 }

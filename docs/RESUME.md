@@ -32,7 +32,8 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - [x] Phase 3 gate: whole block runs on a B300 and agrees with the BF16 loop within quantization error (`smoke`)
 - [ ] Left from phases 1 to 3: CI, cuDNN baseline, quantizer latency, skewed groups, repeat of the baseline run
 - [x] Phase 4, step 1: fused block stages (`block`), 160 rows, two repeats, no failures
-- [ ] Phase 4, step 2: few-token experts (per-tile overhead, tile assignment)
+- [x] Phase 4, step 2: few-token experts (`few`, `fixed`), overlap, graphs and splitting (`overlap`)
+- [x] Phase 4, step 3: stages between the GEMMs (`parts`, `stages`)
 - [ ] Phase 5: autotuner
 - [ ] Phase 6: CUDA graphs, stream semantics
 - [ ] Phase 7: final benchmarks and report
@@ -60,9 +61,26 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - Host time per call fell from about 0.61 ms to 0.08 ms. At 8 tokens it is still most of the block's time.
 - Error against the BF16 loop is unchanged (0.235 against 0.234 at worst, on random Gaussian data).
 
-Next candidates:
+## Phase 4, step 2: few-token experts (`few`, `fixed`, `overlap`, B300, 2026-12-28)
 
-1. Few-token experts: 64 experts at 8 rows each take 0.050 ms, and reading the weights alone should take
-   about a third of that. Check per-tile overhead and tile assignment.
-2. Large batches: at 8,192 tokens profile routing, SwiGLU+quantize and combine separately from the GEMMs.
-3. Move the block's orchestration into one C++ call to cut the remaining host time.
+- A nearly empty GEMM takes 17 us. Each 2048x2048 expert then adds 0.434 us, which is 5.4 TB/s of weights, 85% of the
+  6.4 TB/s read bandwidth measured on the same GPU. The kernel is close to its limit here.
+- Rejected: weight prefetching (two new modes, a few percent slower almost everywhere) and splitting small and large
+  experts into two launches (slower in every case, the second launch costs 15 to 50 us).
+- Overlapped launches plus graph replay: about 10% at 8 tokens, 6% at 64, 3% at 512, nothing or a small loss from
+  2,048 tokens. The engine now overlaps only up to 4,096 token rows. Outputs are bit-identical.
+- Graph replay cuts host time per call from about 38 us to 2 us.
+
+## Phase 4, step 3: stages between the GEMMs (`parts`, B300, 2026-12-29)
+
+At 8,192 tokens the two quantize stages took longer than the GEMMs. Median us, NVFP4, 64 experts, H 2048, I 1024:
+
+| stage | before | after | change |
+|---|---|---|---|
+| gather + quantize | 294 | 36 | quantize a token once, not once per expert it goes to |
+| SwiGLU + quantize | 410 | 107 | no idle threads, 16-byte loads, one pass, no slow division |
+| combine | 87 | 63 | 16-byte loads |
+| route (512 tokens) | 40 | 28 | shorter chunks per block |
+
+The BF16 stages got the same changes. Correction to earlier numbers: `bf16_swap2sm_n64` is up to 1.6x faster than the
+BF16 kernels used as the baseline before, so earlier NVFP4 against BF16 ratios are too high for some shapes.

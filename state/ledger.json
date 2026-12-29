@@ -48,6 +48,60 @@
    "wall_s": 37.6,
    "cost": 0.0984,
    "ok": true
+  },
+  {
+   "stage": "overlap",
+   "start": "2026-12-29 00:20:23",
+   "timeout_s": 230,
+   "worst": 0.8385,
+   "wall_s": 42.0,
+   "cost": 0.11,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 00:21:09",
+   "timeout_s": 150,
+   "worst": 0.6289,
+   "wall_s": 33.7,
+   "cost": 0.0884,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 00:26:52",
+   "timeout_s": 120,
+   "worst": 0.5503,
+   "wall_s": 36.1,
+   "cost": 0.0945,
+   "ok": true
+  },
+  {
+   "stage": "stages",
+   "start": "2026-12-29 00:27:12",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 37.1,
+   "cost": 0.0973,
+   "ok": true
+  },
+  {
+   "stage": "parts",
+   "start": "2026-12-29 00:33:13",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 35.9,
+   "cost": 0.0941,
+   "ok": true
+  },
+  {
+   "stage": "tune",
+   "start": "2026-12-29 00:33:32",
+   "timeout_s": 280,
+   "worst": 0.9696,
+   "wall_s": 49.4,
+   "cost": 0.1293,
+   "ok": true
   }
  ]
 }

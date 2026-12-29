@@ -33,7 +33,7 @@ def encode(x, g):
     b = x.reshape(x.shape[0], -1, 16)
     grid = ue4m3_table()[1:127].to(x.device)
     s = nearest_even(b.abs().amax(-1) / 6, grid)
-    y = b / s[..., None]
+    y = b * (torch.ones_like(s) / s)[..., None]  # like the kernel: multiply by the rounded reciprocal
     v = nearest_even(y.abs(), E2M1[:8].to(x.device)) * torch.where(y < 0, -1.0, 1.0)
     return v.reshape(x.shape), s
 
