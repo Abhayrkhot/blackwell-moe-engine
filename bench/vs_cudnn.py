@@ -5,21 +5,11 @@ import torch
 
 import bmoe
 from bench.common import Rows, counts_for, timed
-from bmoe import ref, tune
+from bmoe import tune
 
 R = Rows()
 SHAPES = [(64, 2048, 2048), (32, 4096, 4096), (64, 2048, 1024)]
 DT = cudnn.data_type
-
-
-def public_layout(sf, S):
-    """Our SM103 scale layout -> the 128 x 4 layout cuDNN documents. Both pad every expert to 128 rows."""
-    r = torch.arange(sf.numel() // S, device=sf.device)
-    v = sf[ref.sf_index(r, S)]
-    r, s = r[:, None], torch.arange(S, device=sf.device)
-    out, t = torch.zeros_like(sf), r % 128
-    out[r // 128 * (S // 4) * 512 + s // 4 * 512 + t % 32 * 16 + t // 32 * 4 + s % 4] = v
-    return out
 
 
 def build(p, a, w, starts, out, E, N, K, S):
@@ -65,7 +55,7 @@ def compare(p, E, N, K, S, skew):
     unscale = None
     if p == "fp4":
         a, w = bmoe.quantize_tokens(a, gr), bmoe.quantize_weights(w)
-        ca, cw = (a.q, public_layout(a.sf, K // 16)), (w.q, public_layout(w.sf, K // 16))
+        ca, cw = (a.q, a.sf), (w.q, w.sf)
         unscale = (1 / a.gscale / w.gscale).repeat_interleave(torch.tensor(counts, device="cuda"))[:, None]
     else:
         ca, cw = a, w
@@ -95,9 +85,11 @@ def compare(p, E, N, K, S, skew):
     if not bmoe.kernels():
         return row
     wsp = bmoe.Workspace()
+    # The block computes this once, ahead of time. cuDNN does not scale its output at all, so it must not be timed here.
+    alpha = 1 / a.gscale / w.gscale if p == "fp4" else torch.ones(E, device="cuda")
 
     def run(c):
-        return lambda: bmoe.grouped_gemm(a=a, w=w, groups=gr, N=N, K=K, out=ours, ws=wsp, reuse=True, **c)
+        return lambda: bmoe.grouped_gemm(a=a, w=w, groups=gr, N=N, K=K, out=ours, ws=wsp, alpha=alpha, reuse=True, **c)
 
     # both sides: every option briefly, then the best three properly
     short = sorted(tune.candidates(p), key=lambda c: timed(run(c), 2, 5)["ms"])[:3]

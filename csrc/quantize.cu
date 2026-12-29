@@ -1,6 +1,7 @@
 // NVFP4 quantizer: E2M1 values, one unsigned E4M3 scale per 16 values, one global scale per tensor.
 //   s_b = ue4m3(max|x_b| * g / 6),  q = e2m1(x * g / s_b),  x ~ q * s_b / g
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdint>
 #include "cutlass/arch/grid_dependency_control.h"
 #include "pdl.h"
@@ -50,6 +51,10 @@ __device__ uint2 encode16(const float* v, uint32_t& scale) {
   return w;
 }
 
+// Scales live in tiles of 128 padded rows x 4 scales, 512 bytes each; the K tiles of 128 rows are contiguous. Offset of
+// row t's scales in a tile. CUTLASS writes this layout differently for SM100 and SM103, but the offsets are the same.
+__device__ __forceinline__ int tile_row(int t) { return (t & 31) * 16 + (t >> 5) * 4; }
+
 // One thread per block of 16 values.
 template <class T>
 __global__ void quantize_kernel(const T* x, const int* xrow, long rows, int K, const int* sf_row, const float* gscale,
@@ -66,10 +71,8 @@ __global__ void quantize_kernel(const T* x, const int* xrow, long rows, int K, c
   for (int j = 0; j < 16; ++j) v[j] = load(p + j) * g;
   uint32_t c;
   reinterpret_cast<uint2*>(q)[i] = encode16(v, c);
-  // SM103 scale layout (differs from SM100): 512-byte tiles of 128 rows x 4 scales; K tiles are contiguous within 128 padded rows.
   const long pr = sf_row[r];
-  const int t = int(pr & 127);
-  sf[(pr >> 7) * (S / 4) * 512 + long(s >> 2) * 512 + (t & 7) * 16 + ((t >> 3) & 3) * 128 + (t >> 5) * 4 + (s & 3)] = uint8_t(c);
+  sf[(pr >> 7) * (S / 4) * 512 + long(s >> 2) * 512 + tile_row(int(pr & 127)) + (s & 3)] = uint8_t(c);
 }
 
 // ---- Fused row kernels: one block per token row, each row with its own global scale ----
@@ -103,12 +106,11 @@ __device__ void load16(const uint16_t* p, float* v) {
 }
 __device__ float swiglu(float gate, float up) { return __fdividef(gate, 1.f + __expf(-gate)) * up; }
 
-// Where row r's scale s lives, given the padded row that holds r's scales (SM103 layout, as above).
+// Where row r's scale s lives, given the padded row that holds r's scales.
 struct ScaleRow {
   uint8_t* p;
   __device__ ScaleRow(uint8_t* sf, int pr, int S) {
-    const int t = pr & 127;
-    p = sf + long(pr >> 7) * (S / 4) * 512 + (t & 7) * 16 + ((t >> 3) & 3) * 128 + (t >> 5) * 4;
+    p = sf + long(pr >> 7) * (S / 4) * 512 + tile_row(pr & 127);
   }
   __device__ uint8_t& operator[](int s) const { return p[long(s >> 2) * 512 + (s & 3)]; }
 };
@@ -142,7 +144,8 @@ __device__ float quantize_row(Get get, Put put, int K, float* sh) {
 __global__ void __launch_bounds__(kRowThreads)
     gather_quantize_kernel(const uint16_t* __restrict__ x, const int* __restrict__ inverse, int topk, int K,
                            const int* __restrict__ sf_row, uint8_t* __restrict__ q, uint8_t* __restrict__ sf,
-                           float* __restrict__ inv) {
+                           float* __restrict__ inv, const int* limit) {
+  const int n = limit ? *limit : INT_MAX;  // sorted rows from here on belong to experts of other GPUs
   __shared__ float sh[kRowThreads / 32];
   const int t = blockIdx.x, S = K / 16;
   const uint16_t* p = x + long(t) * K;
@@ -150,6 +153,7 @@ __global__ void __launch_bounds__(kRowThreads)
   auto put = [&](int s, uint2 w, uint8_t c) {
     for (int k = 0; k < topk; ++k) {
       const int r = to[k];
+      if (r >= n) continue;
       reinterpret_cast<uint2*>(q)[long(r) * S + s] = w;
       ScaleRow(sf, sf_row[r], S)[s] = c;
     }
@@ -162,11 +166,12 @@ __global__ void __launch_bounds__(kRowThreads)
 __global__ void __launch_bounds__(kRowThreads)
     swiglu_quantize_kernel(const uint16_t* __restrict__ gu, const float* __restrict__ inv_in,
                            const float* __restrict__ w, int I, const int* __restrict__ sf_row,
-                           uint8_t* __restrict__ q, uint8_t* __restrict__ sf, float* __restrict__ post) {
+                           uint8_t* __restrict__ q, uint8_t* __restrict__ sf, float* __restrict__ post, const int* limit) {
   cutlass::arch::wait_on_dependent_grids();    // the previous kernel's output, when launched with overlap
   cutlass::arch::launch_dependent_grids();     // the next GEMM may start its setup
   __shared__ float sh[kRowThreads / 32];
   const int r = blockIdx.x;
+  if (limit && r >= *limit) return;
   const uint16_t* p = gu + long(r) * 2 * I;
   const float k = inv_in[r];
   auto get = [&](int s, float* v) {
@@ -190,16 +195,19 @@ __device__ uint32_t to_bf16(float f) {
 
 // BF16 versions of the two kernels above, so the BF16 baseline gets the same fusion and the same tuning.
 __global__ void gather_kernel(const uint16_t* __restrict__ x, const int* __restrict__ inverse, int topk, int K,
-                              uint16_t* __restrict__ out) {
+                              uint16_t* __restrict__ out, const int* limit) {
   const long t = blockIdx.x, n = K / 8;
+  const int end = limit ? *limit : INT_MAX;
   for (int c = threadIdx.x; c < n; c += blockDim.x) {
     const uint4 v = reinterpret_cast<const uint4*>(x)[t * n + c];
-    for (int k = 0; k < topk; ++k) reinterpret_cast<uint4*>(out)[inverse[t * topk + k] * n + c] = v;
+    for (int k = 0; k < topk; ++k)
+      if (const int r = inverse[t * topk + k]; r < end) reinterpret_cast<uint4*>(out)[r * n + c] = v;
   }
 }
-__global__ void swiglu_kernel(const uint16_t* __restrict__ gu, int I, uint16_t* __restrict__ out) {
+__global__ void swiglu_kernel(const uint16_t* __restrict__ gu, int I, uint16_t* __restrict__ out, const int* limit) {
   cutlass::arch::wait_on_dependent_grids();    // the previous kernel's output, when launched with overlap
   cutlass::arch::launch_dependent_grids();     // the next GEMM may start its setup
+  if (limit && int(blockIdx.x) >= *limit) return;
   const uint16_t* p = gu + long(blockIdx.x) * 2 * I;
   uint4* o = reinterpret_cast<uint4*>(out + long(blockIdx.x) * I);
   for (int s = threadIdx.x; s < I / 16; s += blockDim.x) {
@@ -218,20 +226,20 @@ __global__ void swiglu_kernel(const uint16_t* __restrict__ gu, int I, uint16_t* 
 }  // namespace
 
 void gather_quantize(const void* x, const int* inverse, int T, int topk, int K, const int* sf_row, void* q, void* sf,
-                     float* inv, cudaStream_t st) {
+                     float* inv, const int* limit, cudaStream_t st) {
   gather_quantize_kernel<<<T, row_threads(K / 16), 0, st>>>((const uint16_t*)x, inverse, topk, K, sf_row, (uint8_t*)q,
-                                                            (uint8_t*)sf, inv);
+                                                            (uint8_t*)sf, inv, limit);
 }
 void swiglu_quantize(const void* gu, const float* inv_in, const float* w, int rows, int I, const int* sf_row, void* q,
-                     void* sf, float* post, bool pdl, cudaStream_t st) {
+                     void* sf, float* post, const int* limit, bool pdl, cudaStream_t st) {
   launch(swiglu_quantize_kernel, rows, row_threads(I / 16), st, pdl, (const uint16_t*)gu, inv_in, w, I, sf_row, (uint8_t*)q,
-         (uint8_t*)sf, post);
+         (uint8_t*)sf, post, limit);
 }
-void gather_bf16(const void* x, const int* inverse, int T, int topk, int K, void* out, cudaStream_t st) {
-  gather_kernel<<<T, row_threads(K / 8), 0, st>>>((const uint16_t*)x, inverse, topk, K, (uint16_t*)out);
+void gather_bf16(const void* x, const int* inverse, int T, int topk, int K, void* out, const int* limit, cudaStream_t st) {
+  gather_kernel<<<T, row_threads(K / 8), 0, st>>>((const uint16_t*)x, inverse, topk, K, (uint16_t*)out, limit);
 }
-void swiglu_bf16(const void* gu, int rows, int I, void* out, bool pdl, cudaStream_t st) {
-  launch(swiglu_kernel, rows, row_threads(I / 16), st, pdl, (const uint16_t*)gu, I, (uint16_t*)out);
+void swiglu_bf16(const void* gu, int rows, int I, void* out, const int* limit, bool pdl, cudaStream_t st) {
+  launch(swiglu_kernel, rows, row_threads(I / 16), st, pdl, (const uint16_t*)gu, I, (uint16_t*)out, limit);
 }
 
 void quantize(const void* x, const int* xrow, bool bf16, long rows, int K, const int* sf_row, const float* gscale, const int* gidx,

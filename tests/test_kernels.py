@@ -12,8 +12,8 @@ from bench.common import correct, counts_for, setup
 from bmoe import tune
 from bmoe.moe import MoEEngine, moe_loop
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-                                reason="needs compute capability 10.3")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not bmoe.arch(),
+                                reason="needs a B200 or B300")
 
 COUNTS = {
     "one_row": [1],
@@ -35,8 +35,10 @@ def test_matches_reference(kernel, load, N, K):
 
 
 @pytest.mark.parametrize("opts", [dict(cluster=(2, 1)), dict(raster_n=True), dict(sm_count=40), dict(pdl=True)], ids=str)
-@pytest.mark.parametrize("kernel", ["fp4_1sm_n256", "fp4_2sm_n256", "bf16_swap2sm_n64"])
+@pytest.mark.parametrize("kernel", ["fp4_k256_1sm_n192", "fp4_1sm_n256", "fp4_2sm_n256", "bf16_swap2sm_n64"])
 def test_options(kernel, opts):
+    if kernel not in bmoe.kernels():
+        pytest.skip("not for this GPU")
     correct(kernel, COUNTS["edges"], 2048, 1024, **opts)
 
 
@@ -53,7 +55,7 @@ def weights(E, H, I):
             torch.randn(E, H, I, device="cuda", dtype=torch.bfloat16) / I**0.5)
 
 
-@pytest.mark.parametrize("kernel,tol", [("auto", 0.3), ("auto-bf16", 0.02), (("fp4_1sm_n256", "fp4_2sm_n256"), 0.3)])
+@pytest.mark.parametrize("kernel,tol", [("auto", 0.3), ("auto-bf16", 0.02), (("fp4_k256_1sm_n192", "fp4_k256_2sm_n256"), 0.3)])
 @pytest.mark.parametrize("overlap", [None, True, False])
 @pytest.mark.parametrize("T", [1, 8, 700, 3000])
 def test_engine(kernel, tol, overlap, T):
@@ -114,7 +116,7 @@ def test_tuned_engine(tmp_path, monkeypatch):
 def test_rejects_bad_input():
     a, w, gr, qa, qw, out = setup("fp4", [100, 28], 256, 128)
     kw = dict(groups=gr, ws=bmoe.Workspace())
-    ok = lambda **k: bmoe.grouped_gemm(**{**dict(kernel="fp4_1sm_n256", a=qa, w=qw, N=256, K=128, out=out, **kw), **k})  # noqa: E731
+    ok = lambda **k: bmoe.grouped_gemm(**{**dict(kernel="fp4_k256_1sm_n256", a=qa, w=qw, N=256, K=128, out=out, **kw), **k})  # noqa: E731
     ok()
     for bad in [dict(kernel="nope"), dict(N=250), dict(K=96), dict(out=out.float()), dict(out=out[:, ::2]),
                 dict(w=bmoe.QTensor(qw.q[:1], qw.sf, qw.gscale)), dict(a=bmoe.QTensor(qa.q[:5], qa.sf, qa.gscale))]:

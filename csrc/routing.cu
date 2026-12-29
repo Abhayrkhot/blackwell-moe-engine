@@ -3,6 +3,7 @@
 //   scatter : sorted expert outputs * routing weight -> (token, k) order.
 //   combine : y[t] = sum_k out[t*topk + k], FP32 accumulation, one rounding.
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdint>
 #include <cub/block/block_scan.cuh>
 #include "cutlass/arch/grid_dependency_control.h"
@@ -24,15 +25,20 @@ constexpr int kWarps = kThreads / 32;
 
 // Expert ids come from device data the host never sees. An id outside [0, E) would index shared memory out of
 // bounds, so it is clamped: a corrupt router gives a wrong layout, never a fault.
-__device__ __forceinline__ int clamp_id(int id, int E) { return min(max(id, 0), E - 1); }
+// base >= 0 selects expert parallelism: this GPU owns ids base .. base + E - 2, and everything else is sorted last, as
+// expert E - 1.
+__device__ __forceinline__ int clamp_id(int id, int E, int base) {
+  if (base >= 0) return unsigned(id - base) < unsigned(E - 1) ? id - base : E - 1;
+  return min(max(id, 0), E - 1);
+}
 
 __global__ void __launch_bounds__(kThreads)
-    hist_kernel(const int* __restrict__ ids, int n, int chunk, int E, int* __restrict__ hist) {
+    hist_kernel(const int* __restrict__ ids, int n, int chunk, int E, int base_id, int* __restrict__ hist) {
   extern __shared__ int sh[];
   for (int e = threadIdx.x; e < E; e += kThreads) sh[e] = 0;
   __syncthreads();
   const int base = blockIdx.x * chunk;
-  for (int i = base + threadIdx.x; i < min(base + chunk, n); i += kThreads) atomicAdd(&sh[clamp_id(ids[i], E)], 1);
+  for (int i = base + threadIdx.x; i < min(base + chunk, n); i += kThreads) atomicAdd(&sh[clamp_id(ids[i], E, base_id)], 1);
   __syncthreads();
   for (int e = threadIdx.x; e < E; e += kThreads) hist[blockIdx.x * E + e] = sh[e];
 }
@@ -73,7 +79,7 @@ __global__ void __launch_bounds__(kMaxExperts)
 // same expert are ranked by (warp, lane): __match_any_sync ranks them inside a warp and a small
 // per-(warp, expert) count table gives the offset across warps. run[e] carries the count between rounds.
 __global__ void __launch_bounds__(kThreads)
-    scatter_kernel(const int* __restrict__ ids, const float* __restrict__ weights, int n, int chunk, int E, int topk,
+    scatter_kernel(const int* __restrict__ ids, const float* __restrict__ weights, int n, int chunk, int E, int base_id, int topk,
                    const int* __restrict__ start, int* __restrict__ order, int* __restrict__ a_rows,
                    float* __restrict__ sorted_w, const int* __restrict__ off,
                    const int* __restrict__ pad, int* __restrict__ sf_row, int* __restrict__ inverse) {
@@ -89,7 +95,7 @@ __global__ void __launch_bounds__(kThreads)
   for (int r0 = base; r0 < end; r0 += kThreads) {
     const int i = r0 + threadIdx.x;
     const bool valid = i < end;
-    const int e = valid ? clamp_id(ids[i], E) : E;
+    const int e = valid ? clamp_id(ids[i], E, base_id) : E;
     const unsigned peers = __match_any_sync(0xffffffffu, e);
     const int rank = __popc(peers & ((1u << lane) - 1u));
     const int c = __popc(peers);
@@ -151,13 +157,14 @@ __global__ void __launch_bounds__(128) scatter_rows_kernel(const uint16_t* __res
 __global__ void __launch_bounds__(256) combine_sorted_kernel(const uint16_t* __restrict__ o,
                                                              const int* __restrict__ inverse,
                                                              const float* __restrict__ scale, uint16_t* __restrict__ y,
-                                                             int topk, int H) {
+                                                             int topk, int H, const int* limit) {
   cutlass::arch::wait_on_dependent_grids();
-  const int t = blockIdx.x;
+  const int t = blockIdx.x, n = limit ? *limit : INT_MAX;
   for (int c = threadIdx.x; c < H / 8; c += blockDim.x) {
     float acc[8] = {};
     for (int k = 0; k < topk; ++k) {
       const int p = inverse[t * topk + k];
+      if (p >= n) continue;  // another GPU adds this expert's share
       const float s = scale[p];
       const uint4 v = reinterpret_cast<const uint4*>(o + size_t(p) * H)[c];
       const uint32_t w[4] = {v.x, v.y, v.z, v.w};
@@ -177,16 +184,16 @@ __global__ void __launch_bounds__(256) combine_sorted_kernel(const uint16_t* __r
 }  // namespace
 
 void combine_sorted(const void* o, const int* inverse, const float* scale, void* y, int T, int topk, int H,
-                    bool pdl, cudaStream_t st) {
-  launch(combine_sorted_kernel, T, H >= 2048 ? 256 : (H / 8 + 31) / 32 * 32, st, pdl, (const uint16_t*)o, inverse, scale, (uint16_t*)y, topk, H);
+                    const int* limit, bool pdl, cudaStream_t st) {
+  launch(combine_sorted_kernel, T, H >= 2048 ? 256 : (H / 8 + 31) / 32 * 32, st, pdl, (const uint16_t*)o, inverse, scale, (uint16_t*)y, topk, H, limit);
 }
 
-void route(const int* ids, const float* w, int n, int E, int topk, int* hist, int* offsets, int* order, int* a_rows,
+void route(const int* ids, const float* w, int n, int E, int base, int topk, int* hist, int* offsets, int* order, int* a_rows,
            float* sorted_w, int* pad, int* sf_row, int* inverse, cudaStream_t st) {
   const int nb = route_blocks(n);
-  hist_kernel<<<nb, kThreads, E * sizeof(int), st>>>(ids, n, route_chunk(n), E, hist);
+  hist_kernel<<<nb, kThreads, E * sizeof(int), st>>>(ids, n, route_chunk(n), E, base, hist);
   scan_kernel<<<1, kMaxExperts, 0, st>>>(hist, nb, E, offsets, pad);
-  scatter_kernel<<<nb, kThreads, (kWarps * (E + 1) + E) * sizeof(int), st>>>(ids, w, n, route_chunk(n), E, topk, hist, order, a_rows,
+  scatter_kernel<<<nb, kThreads, (kWarps * (E + 1) + E) * sizeof(int), st>>>(ids, w, n, route_chunk(n), E, base, topk, hist, order, a_rows,
                                                                              sorted_w, offsets, pad, sf_row, inverse);
 }
 

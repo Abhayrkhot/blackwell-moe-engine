@@ -43,7 +43,7 @@ evaluated, and Compute Sanitizer covered only the quantize, routing and block-lo
 
 - `nvcc -arch=sm_103a` targets plain sm_103 and loses the FP4 instructions. Use
   `-gencode arch=compute_103a,code=sm_103a`.
-- SM103 scales use a different tile layout from SM100 (`sm103_blockscaled_layout.hpp`).
+- CUTLASS writes the SM100 and SM103 scale layouts differently, but every offset is the same (`tests/test_quantize.py`).
 - Modal imports the runner as `/root/app.py`. An import error there restarts the container in a loop on the paid
   GPU and looks like queueing from the client. `preflight` now runs the same imports on a CPU container first.
 

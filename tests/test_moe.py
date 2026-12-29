@@ -15,7 +15,7 @@ def ref_gemm(kernel, a, w, groups, N, K, *, out, ws, alpha=None, part=0, **_):
     gr = groups
     off = gr.offsets.tolist()
     fp4 = kernel.startswith("fp4")
-    da = ref.decode(a.q, a.sf, gr.sf_rows(off[-1]), K) if fp4 else a.float()
+    da = ref.decode(a.q[: off[-1]], a.sf, gr.sf_rows(off[-1]), K) if fp4 else a.float()
     if alpha is None:
         alpha = 1 / a.gscale / w.gscale if fp4 else torch.ones(gr.E, device=out.device)
     n = torch.arange(N, device=out.device)
@@ -29,7 +29,7 @@ def ref_gemm(kernel, a, w, groups, N, K, *, out, ws, alpha=None, part=0, **_):
 def test_route(T, topk, E):
     ids = torch.rand(T, E, device="cuda").topk(topk, 1).indices.int()
     p = torch.rand(T, topk, device="cuda")
-    off, order, rows, sw, pad, sfr, inv = bmoe._C.route(ids, p, E)
+    off, order, rows, sw, pad, sfr, inv = bmoe._C.route(ids, p, E, -1)
     want = torch.argsort(ids.flatten(), stable=True)
     assert torch.equal(order.long(), want)
     assert torch.equal(rows.long(), want // topk)
@@ -73,7 +73,7 @@ def test_gather(K, topk):
     q = torch.empty(S, K // 2, dtype=torch.uint8, device="cuda")
     sf = torch.empty((S + 127 * E + 127) // 128 * 128 * (K // 16), dtype=torch.uint8, device="cuda")
     inv = torch.empty(S, device="cuda")
-    bmoe._C.gather_quantize(x, inverse, gr.sf_rows(S), q, sf, inv, E)
+    bmoe._C.gather_quantize(x, inverse, gr.sf_rows(S), q, sf, inv, E, None)
     want = x[src].float()
     m = want.abs().amax(1, keepdim=True)
     g = torch.where(m > 0, torch.full_like(m, 2688) / m, torch.ones_like(m))  # not 2688 / m: that rounds twice
@@ -81,7 +81,7 @@ def test_gather(K, topk):
     assert torch.equal(ref.decode(q, sf, gr.sf_rows(S), K), v * s.repeat_interleave(16, 1))
     assert torch.allclose(inv, 1 / g[:, 0], rtol=1e-6, atol=0)
     out = torch.empty(S, K, dtype=torch.bfloat16, device="cuda")
-    bmoe._C.gather_bf16(x, inverse, out)
+    bmoe._C.gather_bf16(x, inverse, out, None)
     assert torch.equal(out, x[src])
 
 
@@ -94,13 +94,13 @@ def test_swiglu(I):
     f = gu.float()
     want = torch.nn.functional.silu(f[:, :I]) * f[:, I:]
     out = torch.empty(S, I, dtype=torch.bfloat16, device="cuda")
-    bmoe._C.swiglu_bf16(gu, out, False)
+    bmoe._C.swiglu_bf16(gu, out, None, False)
     assert ((out.float() - want).abs() <= want.abs() * 2**-7 + 1e-6).all()
     r = torch.arange(S, device="cuda", dtype=torch.int32)
     one, post = torch.ones(S, device="cuda"), torch.empty(S, device="cuda")
     q = torch.empty(S, I // 2, dtype=torch.uint8, device="cuda")
     sf = torch.empty((S + 254) // 128 * 128 * (I // 16), dtype=torch.uint8, device="cuda")
-    bmoe._C.swiglu_quantize(gu, one, one, r, q, sf, post, 1, False)
+    bmoe._C.swiglu_quantize(gu, one, one, r, q, sf, post, 1, None, False)
     got = ref.decode(q, sf, r, I) * post[:, None]
     v, s = ref.encode(want / post[:, None], torch.ones(1, device="cuda"))
     best = v * s.repeat_interleave(16, 1) * post[:, None]
@@ -112,11 +112,11 @@ def test_bad_inputs():
     x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
     i = torch.arange(8, device="cuda", dtype=torch.int32)
     out = torch.empty_like(x)
-    bmoe._C.gather_bf16(x, i, out)
+    bmoe._C.gather_bf16(x, i, out, None)
     for bad in [(x.float(), i, out), (x, i.long(), out), (x, i.cpu(), out), (x, i, out[:4]), (x[:, ::2], i, out),
                 (x, i[:7], out), (torch.randn(8, 129, device="cuda", dtype=torch.bfloat16)[:, 1:], i, out)]:
         with pytest.raises(RuntimeError):
-            bmoe._C.gather_bf16(*bad)
+            bmoe._C.gather_bf16(*bad, None)
 
 
 def small_engine(E=8, H=256, I=192, **kw):
@@ -154,6 +154,28 @@ def test_engine_bad_inputs():
         MoEEngine(torch.zeros(2, 128, 64, device="cuda"), torch.zeros(2, 64, 128, device="cuda"))
 
 
+@pytest.mark.parametrize("kernel", ["fp4", "bf16"])
+@pytest.mark.parametrize("cut", [(0, 3, 8), (0, 1, 2, 8), (0, 8)])
+@pytest.mark.parametrize("T", [1, 40, 700])
+def test_expert_parallel_shares_add_up(kernel, cut, T):
+    """Splitting the experts over GPUs and summing gives the whole block's answer, garbage in unowned rows or not."""
+    torch.manual_seed(0)
+    H, I, E = 256, 192, 8
+    up = torch.randn(E, 2 * I, H, device="cuda", dtype=torch.bfloat16) / H**0.5
+    dn = torch.randn(E, H, I, device="cuda", dtype=torch.bfloat16) / I**0.5
+    b = small_batch(T)
+    whole = MoEEngine(up, dn, kernel, gemm=ref_gemm)(*b).float()
+    total = torch.zeros_like(whole)
+    for lo, hi in zip(cut, cut[1:]):
+        eng = MoEEngine(up[lo:hi], dn[lo:hi], kernel, gemm=ref_gemm, first=lo, experts=E)
+        eng._buffers(T * 2, "cuda")
+        for v in eng.buf.values():
+            if torch.is_tensor(v):
+                v.view(torch.uint8).fill_(255)  # NaN wherever a row is read that nobody wrote
+        total += eng(*b).float()
+    assert (total - whole).norm() / whole.norm() < 5e-3
+
+
 def test_bad_router_ids_do_not_crash():
     """Ids outside [0, E) are clamped on the GPU, where raising is not possible."""
     x, ids, p = small_batch(50)
@@ -165,12 +187,12 @@ def test_bad_router_ids_do_not_crash():
     assert torch.equal(a, want()(x, ids.clamp(0, 7), p))
 
 
-@pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3), reason="supported GPU")
+@pytest.mark.skipif(torch.cuda.is_available() and bmoe.arch() != 0, reason="supported GPU")
 def test_unsupported_gpu_says_so():
     x = torch.zeros(1, 64, device="cuda", dtype=torch.bfloat16)
     g = bmoe.Groups(torch.tensor([1], device="cuda"))
     one = torch.ones(1, device="cuda")
-    with pytest.raises(RuntimeError, match="10.3"):
+    with pytest.raises(RuntimeError, match="need Blackwell"):
         bmoe._C.grouped_gemm("fp4_1sm_n256", x, None, x, None, g.offsets, g.pad_offsets, one, x, x, 64, 64, 0, 1, 1,
                              False, False, 0, False)
 

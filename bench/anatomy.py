@@ -4,7 +4,7 @@ import torch
 
 import bmoe
 from bench.common import Rows, correct, counts_for, timed
-from bench.vs_cudnn import build, public_layout
+from bench.vs_cudnn import build
 from bmoe import tune
 
 R = Rows()
@@ -30,7 +30,7 @@ def cudnn_(p, S, K):
     w = torch.randn(E, N, K, device="cuda", dtype=torch.bfloat16)
     if p == "fp4":
         a, w = bmoe.quantize_tokens(a, gr), bmoe.quantize_weights(w)
-        a, w = (a.q, public_layout(a.sf, K // 16)), (w.q, public_layout(w.sf, K // 16))
+        a, w = (a.q(a.sf, K // 16)), (w.q(w.sf, K // 16))
     out = torch.empty(1, S, N, device="cuda", dtype=torch.bfloat16)
     h, g, vp = build(p, a, w, gr.offsets[:-1].reshape(E, 1, 1).contiguous(), out, E, N, K, S)
     n = g.get_execution_plan_count()

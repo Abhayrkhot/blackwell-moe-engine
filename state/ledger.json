@@ -300,6 +300,66 @@
    "wall_s": 42.9,
    "cost": 0.1125,
    "ok": true
+  },
+  {
+   "stage": "cold",
+   "gpu": "B300",
+   "start": "2026-12-29 01:28:49",
+   "timeout_s": 170,
+   "worst": 0.6813,
+   "wall_s": 42.2,
+   "cost": 0.1107,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:29:16",
+   "timeout_s": 330,
+   "worst": 1.1006,
+   "wall_s": 122.4,
+   "cost": 0.3207,
+   "ok": true
+  },
+  {
+   "stage": "cold",
+   "gpu": "B300",
+   "start": "2026-12-29 01:34:00",
+   "timeout_s": 110,
+   "worst": 0.5241,
+   "wall_s": 37.6,
+   "cost": 0.0984,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:34:22",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 49.0,
+   "cost": 0.1284,
+   "ok": true
+  },
+  {
+   "stage": "cold",
+   "gpu": "B300",
+   "start": "2026-12-29 01:41:14",
+   "timeout_s": 110,
+   "worst": 0.5241,
+   "wall_s": 41.5,
+   "cost": 0.1087,
+   "ok": true
+  },
+  {
+   "stage": "sanitize",
+   "gpu": "B300",
+   "start": "2026-12-29 01:41:40",
+   "timeout_s": 100,
+   "worst": 0.4979,
+   "wall_s": 32.7,
+   "cost": 0.0856,
+   "ok": true
   }
  ]
 }

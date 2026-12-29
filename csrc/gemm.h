@@ -35,6 +35,7 @@ struct GemmKernelBase {
   virtual ~GemmKernelBase() = default;
   virtual std::string name() const = 0;
   virtual bool fp4() const = 0;
+  virtual int sm() const = 0;  // 103: B300 only; 0: B200 and B300
   virtual int sms_per_tile() const = 0;
   virtual int stages() const = 0;  // K-chunks buffered in shared memory
   virtual size_t workspace(const GemmArgs&) const = 0;

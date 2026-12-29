@@ -38,6 +38,7 @@ inline void cutlass_ok(cutlass::Status s, const char* what) {
 
 template <bool TwoSm, int TileN, bool Swap = false>
 struct Fp4Traits {
+  static constexpr int kSm = 103;
   static constexpr bool kSwap = Swap;
   static constexpr bool kFp4 = true;
   using Arch = cutlass::arch::Sm103;
@@ -51,8 +52,28 @@ struct Fp4Traits {
                                    cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103>;
 };
 
+// The same product with plain NVFP4 instead of the "ultra" instructions: K tiles of 256
+// instead of 768. The only NVFP4 kernels for a B200. On a B300 they win on small batches, because a multiply can start
+// after a third of the data has arrived.
+template <bool TwoSm, int TileN, bool Swap = false>
+struct Fp4K256Traits {
+  static constexpr bool kSwap = Swap;
+  static constexpr bool kFp4 = true;
+  static constexpr int kSm = 0;
+  using Arch = cutlass::arch::Sm100;
+  using OpClass = cutlass::arch::OpClassBlockScaledTensorOp;
+  using Elem = cutlass::float_e2m1_t;
+  using InA = cute::tuple<cutlass::float_e2m1_t, cutlass::float_ue4m3_t>;
+  using InB = InA;
+  static constexpr int kAlignIn = 32;
+  using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::Int<TileN>, cute::_256>;
+  using Sched = std::conditional_t<TwoSm, cutlass::gemm::KernelPtrArrayTmaWarpSpecialized2SmNvf4Sm100,
+                                   cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmNvf4Sm100>;
+};
+
 template <bool TwoSm, int TileN, bool Swap = false>
 struct Bf16Traits {
+  static constexpr int kSm = 0;
   static constexpr bool kSwap = Swap;
   static constexpr bool kFp4 = false;
   using Arch = cutlass::arch::Sm100;
@@ -162,6 +183,7 @@ struct Kernel final : GemmKernelBase {
   explicit Kernel(std::string n) : nm(std::move(n)) {}
   std::string name() const override { return nm; }
   bool fp4() const override { return T::kFp4; }
+  int sm() const override { return T::kSm; }
   int sms_per_tile() const override { return TwoSm ? 2 : 1; }
   int stages() const override { return Gemm::kStages; }
 

@@ -20,14 +20,23 @@ class MoEEngine:
     Scratch buffers belong to the engine and are reused. Calls from another CUDA stream first wait for the last one.
     Capturing a CUDA graph: call once eagerly at that size first, keep the engine alive as long as the
     graph, and do not replay on one stream while calling the engine on another.
+    Expert parallelism: give each GPU its own experts' weights, `first` (the id of its first expert) and `group` (a
+    torch.distributed group). Every rank passes the same tokens and global ids; the results are summed over the group.
+    group=None with first set returns this GPU's share only.
     `gemm` replaces the kernel in tests, so the block's logic can be checked without a Blackwell GPU.
     """
 
-    def __init__(self, w_up, w_down, kernel="auto", gemm=grouped_gemm, fused=True, overlap=None, **opts):
+    def __init__(self, w_up, w_down, kernel="auto", gemm=grouped_gemm, fused=True, overlap=None, first=None, group=None, experts=None, **opts):
         self.E, two_i, self.H = w_up.shape
         self.I = two_i // 2
         if w_down.shape != (self.E, self.H, self.I):
             raise ValueError(f"w_down must be {(self.E, self.H, self.I)}, got {tuple(w_down.shape)}")
+        if first is None and group is not None:
+            raise ValueError("expert parallelism needs first, the id of this GPU's first expert")
+        if first is not None and (first < 0 or not fused):
+            raise ValueError("expert parallelism needs first >= 0 and the fused engine")
+        # experts: how many there are on all GPUs together, used to guess this GPU's share of the token rows
+        self.first, self.group, self.experts = first, group, experts or self.E
         self.auto = kernel.startswith("auto") if isinstance(kernel, str) else False
         self.fp4 = kernel != "auto-bf16" if self.auto else (kernel if isinstance(kernel, str) else kernel[0])[:3] == "fp4"
         self.kernel, self.gemm, self.opts, self.plans = kernel, gemm, opts, {}
@@ -47,7 +56,8 @@ class MoEEngine:
         if S not in self.plans:
             if self.auto:
                 p = "fp4" if self.fp4 else "bf16"
-                up, dn = tune.lookup(p, self.E, S, 2 * self.I, self.H), tune.lookup(p, self.E, S, self.H, self.I)
+                n = self._share(S)
+                up, dn = tune.lookup(p, self.E, n, 2 * self.I, self.H), tune.lookup(p, self.E, n, self.H, self.I)
             else:
                 k = (self.kernel,) * 2 if isinstance(self.kernel, str) else self.kernel
                 up, dn = dict(self.opts, kernel=k[0]), dict(self.opts, kernel=k[1])
@@ -56,11 +66,18 @@ class MoEEngine:
             self.plans[S] = up, dn, lap and self.can_overlap
         return self.plans[S]
 
+    def _share(self, S):
+        return S if self.first is None else max(1, S * self.E // self.experts)
+
+    def _route(self, ids, probs):
+        ids, probs = ids.to(torch.int32).contiguous(), probs.float().contiguous()
+        return _C.route(ids, probs, self.E, -1) if self.first is None else _C.route(ids, probs, self.E + 1, self.first)
+
     def tune(self, x, ids, probs, **kw):
         """Measure the kernels on this routing, cache the winners, and use them for this batch size."""
-        off = _C.route(ids.to(torch.int32).contiguous(), probs.float().contiguous(), self.E)[0]
+        off = self._route(ids, probs)[0][: self.E + 1]
         counts, p = off.diff().tolist(), "fp4" if self.fp4 else "bf16"
-        r = [tune.tune(p, counts, N, K, **kw) for N, K in ((2 * self.I, self.H), (self.H, self.I))]
+        r = [tune.tune(p, counts, N, K, S=self._share(ids.numel()), **kw) for N, K in ((2 * self.I, self.H), (self.H, self.I))]
         self.plans.clear()
         return r
 
@@ -86,9 +103,9 @@ class MoEEngine:
 
     def _fused(self, x, ids, probs):
         S, H, I, E = ids.numel(), self.H, self.I, self.E
-        ids, probs = ids.to(torch.int32).contiguous(), probs.float().contiguous()
-        off, _, _, sw, pad, sfr, inv = _C.route(ids, probs, E)
-        gr = Groups.from_offsets(off, pad)
+        off, _, _, sw, pad, sfr, inv = self._route(ids, probs)
+        lim = None if self.first is None else off[E : E + 1]  # sorted rows this GPU owns; other GPUs' rows come after
+        gr = Groups.from_offsets(off[: E + 1], pad[: E + 1])
         b = self._buffers(S, x.device)
         gu, o = b["gu"][:S], b["o"][:S]
         ku, kd, lap = self.plan(S)
@@ -108,16 +125,19 @@ class MoEEngine:
             up(part=1)
             down(part=1)
         if self.fp4:
-            _C.gather_quantize(x, inv, sfr, b["qx"], b["sx"], b["ix"], E)
+            _C.gather_quantize(x, inv, sfr, b["qx"], b["sx"], b["ix"], E, lim)
         else:
-            _C.gather_bf16(x, inv, qx)
+            _C.gather_bf16(x, inv, qx, lim)
         up(**run)
         if self.fp4:
-            _C.swiglu_quantize(gu, b["ix"], sw, sfr, b["qh"], b["sh"], b["ih"], E, lap)
+            _C.swiglu_quantize(gu, b["ix"], sw, sfr, b["qh"], b["sh"], b["ih"], E, lim, lap)
         else:
-            _C.swiglu_bf16(gu, qh, lap)
+            _C.swiglu_bf16(gu, qh, lim, lap)
         down(**run)
-        return _C.combine_sorted(o, inv, b["ih"] if self.fp4 else sw, ids.shape[1], lap)
+        y = _C.combine_sorted(o, inv, b["ih"] if self.fp4 else sw, ids.shape[1], lim, lap)
+        if self.group is not None:
+            torch.distributed.all_reduce(y, group=self.group)
+        return y
 
     def __call__(self, x, ids, probs):
         if x.dim() != 2 or x.shape[1] != self.H or x.dtype != torch.bfloat16:
@@ -133,7 +153,7 @@ class MoEEngine:
             return self._fused(x.contiguous(), ids, probs)
         S = ids.numel()
         ku, kd, _ = self.plan(S)
-        off, order, rows, sw, *_ = _C.route(ids.to(torch.int32).contiguous(), probs.float().contiguous(), self.E)
+        off, order, rows, sw, *_ = self._route(ids, probs)
         gr = Groups.from_offsets(off)
         a = quantize_tokens(x, gr, rows) if self.fp4 else x[rows]
         gu = x.new_empty(S, 2 * self.I)

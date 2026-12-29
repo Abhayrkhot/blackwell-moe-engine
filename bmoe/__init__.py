@@ -8,17 +8,33 @@ import torch
 
 from . import _C
 
-__all__ = ["Groups", "QTensor", "quantize_weights", "quantize_tokens", "grouped_gemm", "Workspace", "kernels"]
+__all__ = ["arch", "Groups", "QTensor", "quantize_weights", "quantize_tokens", "grouped_gemm", "Workspace", "kernels"]
 
 GMAX = 6.0 * 448.0  # largest E2M1 value times largest scale
 
 
-def kernels() -> list[str]:
-    return sorted(_C.kernels())
+def arch() -> int:
+    """100 on B200, 103 on B300, otherwise 0."""
+    if not torch.cuda.is_available():
+        return 0
+    major, minor = torch.cuda.get_device_capability()
+    return major * 10 + minor if (major, minor) in ((10, 0), (10, 3)) else 0
+
+
+def kernels(sm: int | None = None) -> list[str]:
+    """The kernels that run on this GPU. Without a Blackwell GPU: those for B300."""
+    return sorted(_C.kernels(sm or arch() or 103))
 
 
 def pad128(n):
     return (n + 127) // 128 * 128
+
+
+def scale_index(rows, S):
+    """Offset of scale (padded row, s): tiles of 128 rows x 4 scales, 512 bytes each. The same on B200 and B300."""
+    s, r = torch.arange(S, device=rows.device), rows.long()[:, None]
+    t = r % 128
+    return r // 128 * (S // 4) * 512 + s // 4 * 512 + t % 32 * 16 + t // 32 * 4 + s % 4
 
 
 @dataclass

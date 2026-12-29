@@ -59,9 +59,11 @@ def test_weights(N):
         assert err < 0.12
 
 
+@pytest.mark.parametrize("sm", [100, 103])
 @pytest.mark.parametrize("rows,K", [(128, 64), (300, 192), (1, 2048), (513, 768)])
-def test_layout_matches_cutlass(rows, K):
+def test_layout_matches_cutlass(rows, K, sm):
     S = K // 16
-    got = ref.sf_index(torch.arange(rows), S)
-    want = torch.tensor([[bmoe._C.sf_offset(rows, K, r, s) for s in range(S)] for r in range(rows)])
+    got = bmoe.scale_index(torch.arange(rows), S)
+    want = torch.tensor([[bmoe._C.sf_offset(rows, K, r, s, sm) for s in range(S)] for r in range(rows)])
     assert torch.equal(got, want)
+

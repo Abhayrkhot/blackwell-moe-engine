@@ -9,10 +9,11 @@ inline int route_chunk(int n) {
   return c < 4096 ? c : 4096;
 }
 inline int route_blocks(int n) { return (n + route_chunk(n) - 1) / route_chunk(n); }  // hist needs route_blocks(n) * E ints
-void route(const int* ids, const float* w, int n, int E, int topk, int* hist, int* offsets, int* order, int* a_rows,
+// base < 0: this GPU owns all E experts. Otherwise it owns ids base .. base + E - 2, and pairs for other GPUs come last.
+void route(const int* ids, const float* w, int n, int E, int base, int topk, int* hist, int* offsets, int* order, int* a_rows,
            float* sorted_w, int* pad, int* sf_row, int* inverse, cudaStream_t st);
 void combine_sorted(const void* o, const int* inverse, const float* scale, void* y, int T, int topk, int H,
-                    bool pdl, cudaStream_t st);
+                    const int* limit, bool pdl, cudaStream_t st);
 void scatter_rows(const void* in, const int* order, const float* w, void* out, int rows, int H, cudaStream_t st);
 void combine(const void* out, void* y, int T, int topk, int H, cudaStream_t st);
 }  // namespace bme

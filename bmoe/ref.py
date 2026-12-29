@@ -2,6 +2,8 @@
 
 import torch
 
+import bmoe
+
 E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
 
 
@@ -11,19 +13,11 @@ def ue4m3_table():
     return torch.where(e > 0, (8 + m) * 2.0 ** (e - 10).float(), m * 2.0**-9)
 
 
-def sf_index(rows, S):
-    """Offset of scale (padded row, s) in the CUTLASS SM103 layout: tiles of 128 rows x 4 scales, 512 bytes each."""
-    s = torch.arange(S, device=rows.device)
-    r = rows.long()[:, None]
-    t = r % 128
-    return r // 128 * (S // 4) * 512 + s // 4 * 512 + t % 8 * 16 + t // 8 % 4 * 128 + t // 32 * 4 + s % 4
-
-
 def decode(q, sf, rows, K):
     """Packed values and tiled scales -> FP32 (still multiplied by the global scale)."""
     q = q.reshape(-1, K // 2).long()
     v = E2M1.to(q.device)[torch.stack([q & 15, q >> 4], -1).reshape(-1, K)]
-    s = ue4m3_table().to(q.device)[sf[sf_index(rows, K // 16)].long()]
+    s = ue4m3_table().to(q.device)[sf[bmoe.scale_index(rows, K // 16)].long()]
     return v * s.repeat_interleave(16, 1)
 
 
