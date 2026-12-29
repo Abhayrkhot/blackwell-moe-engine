@@ -21,6 +21,15 @@
    "wall_s": 38.6,
    "cost": 0.1012,
    "ok": true
+  },
+  {
+   "stage": "block",
+   "start": "2026-12-28 23:10:57",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 47.0,
+   "cost": 0.1232,
+   "ok": true
   }
  ]
 }
