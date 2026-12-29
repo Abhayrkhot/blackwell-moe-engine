@@ -6,14 +6,15 @@ Everything needed to continue is in this repo or on the Modal volume `bme-result
 
 ```bash
 python3 modal_runner/budget.py                                          # money used so far
-modal run modal_runner/app.py --stage smoke --timeout 240               # runs only the missing rows
+scripts/stage.sh final 290                                              # runs only the missing rows
+python3 scripts/report.py                                               # rebuild docs/RESULTS.md and the plots
 ```
 
 - A run is refused if its worst case (timeout plus 90 s) would pass the cap in `state/ledger.json`.
 - Rows are saved to the volume every 10 s and copied to `results/<stage>.jsonl` at the end.
   If a run is killed: `modal volume get bme-results smoke.jsonl results/`.
-- A finished row is keyed by its settings and the hash of the compiled extension. Failed rows are retried;
-  rebuilding the kernels makes every row run again, so finish a stage before rebuilding.
+- A finished row is keyed by its settings and the hash of the compiled extension and the Python
+  sources. Failed rows are retried; any code change makes every row run again.
 - This repo stays local for now: do not push it to GitHub.
 - Waiting in Modal's GPU queue is free. Modal credit is shared with other apps in the workspace.
 
@@ -30,13 +31,14 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - [x] Phase 3 code: routing and MoE block logic tested with a reference GEMM (box)
 - [x] Phase 1 gate: native SM103 NVFP4 is correct on a B300, baselines recorded (`smoke`, build 451a89391f7f)
 - [x] Phase 3 gate: whole block runs on a B300 and agrees with the BF16 loop within quantization error (`smoke`)
-- [ ] Left from phases 1 to 3: CI, cuDNN baseline, quantizer latency, skewed groups, repeat of the baseline run
-- [x] Phase 4, step 1: fused block stages (`block`), 160 rows, two repeats, no failures
-- [x] Phase 4, step 2: few-token experts (`few`, `fixed`), overlap, graphs and splitting (`overlap`)
-- [x] Phase 4, step 3: stages between the GEMMs (`parts`, `stages`)
-- [ ] Phase 5: autotuner
-- [ ] Phase 6: CUDA graphs, stream semantics
-- [ ] Phase 7: final benchmarks and report
+- [x] Phase 4: fused stages, few-token experts, overlap, once-per-token quantizing, 32-byte and TMA output
+- [x] Phase 5: autotuner with an on-disk cache (`bmoe/tune.py`, stage `tune`)
+- [x] Phase 6: CUDA graphs, streams, buffer lifetime, input checks (`tests/test_kernels.py`, stage `suite`)
+- [x] Leftovers: cuDNN baseline (`vs_cudnn`), skewed experts, PyTorch loop, quantizer latency (`stages`), CI file
+- [x] Phase 7: 36 block workloads, 385 kernel correctness configurations, plots and report (`docs/RESULTS.md`)
+
+Not done: GitHub CI has never run (the repo is local), B200/SM100 and multi-GPU are out of scope, no real model was
+evaluated, and Compute Sanitizer covered only the quantize, routing and block-logic kernels (on the box GPU, 0 errors).
 
 ## Notes
 
@@ -45,6 +47,8 @@ scripts/test_box.sh    # quantizer, routing and block logic on the box GPU
 - SM103 scales use a different tile layout from SM100 (`sm103_blockscaled_layout.hpp`).
 - Modal imports the runner as `/root/app.py`. An import error there restarts the container in a loop on the paid
   GPU and looks like queueing from the client. `preflight` now runs the same imports on a CPU container first.
+
+The sections below are a log of how the design got here. Current numbers are in `docs/RESULTS.md`.
 
 ## What the first session says (one run, 2026-12-28)
 
@@ -84,3 +88,16 @@ At 8,192 tokens the two quantize stages took longer than the GEMMs. Median us, N
 
 The BF16 stages got the same changes. Correction to earlier numbers: `bf16_swap2sm_n64` is up to 1.6x faster than the
 BF16 kernels used as the baseline before, so earlier NVFP4 against BF16 ratios are too high for some shapes.
+
+## Phase 5: what the cuDNN comparison changed (2026-12-29)
+
+The first comparison showed cuDNN ahead: up to 2x in BF16 and about 20% in NVFP4 at 65,536 rows. Sweeping K with a fixed output size
+showed why: writing the output took 140 us (NVFP4) and 220 to 420 us (BF16) however small the multiply was.
+
+- Stores were 16 bytes, half a memory sector. Declaring 32-byte alignment switches CUTLASS to 256-bit stores:
+  NVFP4 went from 187 to 146 us (64 experts, 2048 x 2048) and from 540 to 394 us (32 experts, 4096 x 4096).
+- Output through shared memory and TMA is better still for BF16 (322 to 191 us at K 1024) and for NVFP4 at K 1024.
+- The GEMM now overlaps with its own argument kernel.
+- Tried and dropped: larger SM clusters as the main fix (a few percent), swapped 256-wide tiles (slower).
+- Bug fixed: with overlap, the first call in a process failed unless a plain call had run before it.
+- Still open: with a cold cache cuDNN is faster on small NVFP4 batches, and in BF16 at large K.
