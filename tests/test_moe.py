@@ -172,7 +172,7 @@ def test_unsupported_gpu_says_so():
     one = torch.ones(1, device="cuda")
     with pytest.raises(RuntimeError, match="10.3"):
         bmoe._C.grouped_gemm("fp4_1sm_n256", x, None, x, None, g.offsets, g.pad_offsets, one, x, x, 64, 64, 0, 1, 1,
-                             False, False, 0, 1, 0, False)
+                             False, False, 0, False)
 
 
 def test_tuner(tmp_path, monkeypatch):

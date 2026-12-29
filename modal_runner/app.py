@@ -20,10 +20,11 @@ import budget  # noqa: E402
 image = (
     modal.Image.from_registry("python:3.12-slim-trixie")
     .pip_install("torch==2.14.1", index_url="https://download.pytorch.org/whl/cu130")
-    .pip_install("numpy")
+    .pip_install("numpy", "pytest==9.0.2", "nvidia-cudnn-frontend==1.35.1")
     .add_local_dir(ROOT / "modal_runner", "/root/modal_runner", ignore=["**/__pycache__"])
     .add_local_dir(ROOT / "bmoe", "/root/work/bmoe", ignore=["**/__pycache__"])
     .add_local_dir(ROOT / "bench", "/root/work/bench", ignore=["**/__pycache__"])
+    .add_local_dir(ROOT / "tests", "/root/work/tests", ignore=["**/__pycache__"])
 )
 vol = modal.Volume.from_name("bme-results", create_if_missing=True)
 app = modal.App("blackwell-moe-engine", image=image)

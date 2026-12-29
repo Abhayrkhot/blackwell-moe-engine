@@ -14,15 +14,16 @@ class MoEEngine:
     fused=True runs each stage between the GEMMs as one kernel, with a global scale per token row.
     fused=False is the first version (one small kernel per operation), kept as the ablation baseline.
     overlap=True writes both GEMMs' arguments right after routing and lets every later kernel start its setup while
-    the previous one finishes (needs SM90 or later). Default: only for small batches, where it helps.
+    the previous one finishes (needs SM90 or later). Default: wherever it was measured to help.
     kernel is one name, an (up, down) pair, or "auto" / "auto-bf16": the best measured choice for the batch size,
     from bmoe.tune's cache (a rule of thumb until `tune` has run).
     Scratch buffers belong to the engine and are reused. Calls from another CUDA stream first wait for the last one.
-    Capturing a CUDA graph: call once eagerly at that size first, and keep the engine alive as long as the graph.
+    Capturing a CUDA graph: call once eagerly at that size first, keep the engine alive as long as the
+    graph, and do not replay on one stream while calling the engine on another.
     `gemm` replaces the kernel in tests, so the block's logic can be checked without a Blackwell GPU.
     """
 
-    def __init__(self, w_up, w_down, kernel="fp4_2sm_n256", gemm=grouped_gemm, fused=True, overlap=None, **opts):
+    def __init__(self, w_up, w_down, kernel="auto", gemm=grouped_gemm, fused=True, overlap=None, **opts):
         self.E, two_i, self.H = w_up.shape
         self.I = two_i // 2
         if w_down.shape != (self.E, self.H, self.I):
@@ -50,8 +51,8 @@ class MoEEngine:
             else:
                 k = (self.kernel,) * 2 if isinstance(self.kernel, str) else self.kernel
                 up, dn = dict(self.opts, kernel=k[0]), dict(self.opts, kernel=k[1])
-            # measured on a B300: overlap saves 3 to 10% up to about 4,096 rows, then costs up to 3%
-            lap = S <= 4096 if self.overlap is None else self.overlap
+            # measured on a B300: overlap saves 2 to 10% in NVFP4 at every size; in BF16 it costs up to 8% above 4,096 rows
+            lap = self.fp4 or S <= 4096 if self.overlap is None else self.overlap
             self.plans[S] = up, dn, lap and self.can_overlap
         return self.plans[S]
 
@@ -123,10 +124,11 @@ class MoEEngine:
             raise ValueError(f"x must be bf16 [T, {self.H}], got {x.dtype} {tuple(x.shape)}")
         if ids.dim() != 2 or ids.shape[0] != x.shape[0] or probs.shape != ids.shape:
             raise ValueError(f"ids and probs must both be [{x.shape[0]}, topk]")
-        now = torch.cuda.current_stream(x.device)
-        if self.stream is not None and self.stream != now:
-            now.wait_stream(self.stream)
-        self.stream = now
+        if not torch.cuda.is_current_stream_capturing():  # a capture may not wait; torch.cuda.graph has synchronized
+            now = torch.cuda.current_stream(x.device)
+            if self.stream is not None and self.stream != now:
+                now.wait_stream(self.stream)
+            self.stream = now
         if self.fused:
             return self._fused(x.contiguous(), ids, probs)
         S = ids.numel()

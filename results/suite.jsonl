@@ -1,0 +1,4 @@
+{"key": {"suite": "tests"}, "build": "da0b7e9e7971", "error": "AssertionError: {'passed': 618, 'failed': 1, 'skipped': 1} ['tests/test_kernels.py::test_graph_outlives_buffer_growth']", "row_s": 10.77}
+{"key": {"suite": "tests"}, "build": "da0b7e9e7971", "passed": 619, "skipped": 1, "row_s": 7.35}
+{"key": {"suite": "tests"}, "build": "18e6e49a73e4", "passed": 621, "skipped": 1, "row_s": 17.2}
+{"key": {"suite": "tests"}, "build": "8f62f79cdc5b", "passed": 621, "skipped": 1, "row_s": 16.75}
