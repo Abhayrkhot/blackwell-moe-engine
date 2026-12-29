@@ -1,0 +1,128 @@
+diff --git a/include/cutlass/detail/collective/sm103_kernel_type.hpp b/include/cutlass/detail/collective/sm103_kernel_type.hpp
+index 19a4d4a..1e5fd80 100644
+--- a/include/cutlass/detail/collective/sm103_kernel_type.hpp
++++ b/include/cutlass/detail/collective/sm103_kernel_type.hpp
+@@ -39,7 +39,9 @@ namespace cutlass::sm103::detail {
+ 
+ enum class KernelPrefetchType {
+   TmaPrefetch,      // TMA Prefetch (is the default version)
+-  Disable           // Disable Prefetch
++  Disable,          // Disable Prefetch
++  Rolling,  // bme: TmaPrefetch for every cluster shape
++  Burst     // bme: at the start of a tile, prefetch all of its weights that do not fit in shared memory
+ };
+ 
+ } // namespace cutlass::sm103::detail
+diff --git a/include/cutlass/gemm/collective/builders/sm103_blockscaled_umma_builder.inl b/include/cutlass/gemm/collective/builders/sm103_blockscaled_umma_builder.inl
+index 1d920ce..9e24c3d 100644
+--- a/include/cutlass/gemm/collective/builders/sm103_blockscaled_umma_builder.inl
++++ b/include/cutlass/gemm/collective/builders/sm103_blockscaled_umma_builder.inl
+@@ -461,7 +461,10 @@ struct CollectiveBuilder<
+   // Others
+   //
+ 
+-  static constexpr cutlass::sm103::detail::KernelPrefetchType PrefetchType = cute::is_base_of_v<KernelScheduleSm103BlockScaledMxNvf4UltraDisablePrefetch, BuilderScheduleTag> 
++  static constexpr cutlass::sm103::detail::KernelPrefetchType PrefetchType =
++    cute::is_base_of_v<KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraRolling, BuilderScheduleTag> ? cutlass::sm103::detail::KernelPrefetchType::Rolling :
++    cute::is_base_of_v<KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraBurst, BuilderScheduleTag> ? cutlass::sm103::detail::KernelPrefetchType::Burst :
++    cute::is_base_of_v<KernelScheduleSm103BlockScaledMxNvf4UltraDisablePrefetch, BuilderScheduleTag>
+                                                                              || cute::is_base_of_v<KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraDisablePrefetch, BuilderScheduleTag>
+                                                                                                                                                                          ? cutlass::sm103::detail::KernelPrefetchType::Disable :
+                                                                                                                                                                            cutlass::sm103::detail::KernelPrefetchType::TmaPrefetch;                                                                            
+diff --git a/include/cutlass/gemm/collective/builders/sm1xx_common.inl b/include/cutlass/gemm/collective/builders/sm1xx_common.inl
+index 5d573d6..3237680 100644
+--- a/include/cutlass/gemm/collective/builders/sm1xx_common.inl
++++ b/include/cutlass/gemm/collective/builders/sm1xx_common.inl
+@@ -149,6 +149,8 @@ constexpr uint32_t find_vector_size() {
+                 || cute::is_same_v<BuilderScheduleTag, KernelTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103DisablePrefetch>
+                 || cute::is_same_v<BuilderScheduleTag, KernelTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103TmaPrefetch>
+                 || cute::is_same_v<BuilderScheduleTag, KernelTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103TmaPrefetch>
++                || cute::is_base_of_v<KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraRolling, BuilderScheduleTag>
++                || cute::is_base_of_v<KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraBurst, BuilderScheduleTag>
+                 || cute::is_same_v<BuilderScheduleTag, KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103>
+                 || cute::is_same_v<BuilderScheduleTag, KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103>
+                 || cute::is_same_v<BuilderScheduleTag, KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103TmaPrefetch>
+diff --git a/include/cutlass/gemm/collective/sm103_blockscaled_mma_array_warpspecialized.hpp b/include/cutlass/gemm/collective/sm103_blockscaled_mma_array_warpspecialized.hpp
+index 602971d..47c476c 100644
+--- a/include/cutlass/gemm/collective/sm103_blockscaled_mma_array_warpspecialized.hpp
++++ b/include/cutlass/gemm/collective/sm103_blockscaled_mma_array_warpspecialized.hpp
+@@ -294,6 +294,9 @@ struct CollectiveMma<
+   using RuntimeDataTypeB = typename detail::sm10x_block_scale_runtime_input_t<ElementBMma, IsRuntimeDataTypeB>::Type;
+ 
+   using SmemPrefetchType = uint8_t;
++  // bme: these modes prefetch for every cluster shape
++  static constexpr bool kAlwaysPrefetch = PrefetchType == cutlass::sm103::detail::KernelPrefetchType::Rolling ||
++                                          PrefetchType == cutlass::sm103::detail::KernelPrefetchType::Burst;
+ 
+   struct SharedStorage {
+     struct TensorStorage : cute::aligned_struct<128, _0> {
+@@ -972,6 +975,9 @@ struct CollectiveMma<
+       if constexpr (PrefetchType == cutlass::sm103::detail::KernelPrefetchType::TmaPrefetch) {
+         tma_prefetch_fn();
+       }
++      else if constexpr (PrefetchType == cutlass::sm103::detail::KernelPrefetchType::Rolling) {
++        if (cute::elect_one_sync()) { tma_prefetch_fn(); }
++      }
+ 
+       prefetch_buf_idx = (prefetch_buf_idx + 1) % BuffersPerKtile;
+       if(prefetch_buf_idx == 0) {
+@@ -1037,6 +1043,18 @@ struct CollectiveMma<
+       }
+     }
+ 
++    // bme: ask L2 for the rest of this tile's weights at once. Shared memory holds only a few chunks, so without
++    // this the loads of a tile that is mostly weights are limited by memory latency.
++    if constexpr (PrefetchType == cutlass::sm103::detail::KernelPrefetchType::Burst) {
++      if (*k_tile_iter == 0 && prefetch_k_tile_count + tile_k_advance > 0 && cute::elect_one_sync()) {
++        auto desc_b = observed_tma_load_b_->with(get<1>(input_tensormaps), *pipeline.producer_get_barrier(mainloop_pipe_producer_state), mcast_mask_b);
++        const int chunks = (prefetch_k_tile_count + tile_k_advance) * BuffersPerKtile;
++        for (int c = LoadABPipelineStageCount; c < chunks; ++c) {
++          prefetch(desc_b, group_modes<0,2>(tBgB(_,_,c % BuffersPerKtile, c / BuffersPerKtile)));
++        }
++      }
++    }
++
+     // Issue the Mainloop loads
+     CUTLASS_PRAGMA_NO_UNROLL
+     while (k_tile_count > 0) {
+diff --git a/include/cutlass/gemm/dispatch_policy.hpp b/include/cutlass/gemm/dispatch_policy.hpp
+index 338411e..b463bf7 100644
+--- a/include/cutlass/gemm/dispatch_policy.hpp
++++ b/include/cutlass/gemm/dispatch_policy.hpp
+@@ -927,6 +927,14 @@ struct KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103Disable
+ struct KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs32Sm103DisablePrefetch final : KernelSchedule1Sm, KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraDisablePrefetch { };
+ struct KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs32Sm103DisablePrefetch final : KernelSchedule2Sm, KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraDisablePrefetch { };
+ 
++// bme: prefetch modes that do not depend on the cluster shape
++struct KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraRolling : KernelSchedulePtrArraySm103BlockScaledGemm {};
++struct KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103Rolling final : KernelSchedule1Sm, KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraRolling { };
++struct KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103Rolling final : KernelSchedule2Sm, KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraRolling { };
++struct KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraBurst : KernelSchedulePtrArraySm103BlockScaledGemm {};
++struct KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103Burst final : KernelSchedule1Sm, KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraBurst { };
++struct KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103Burst final : KernelSchedule2Sm, KernelSchedulePtrArraySm103BlockScaledMxNvf4UltraBurst { };
++
+ using KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103 = KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103DisablePrefetch;
+ using KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103 = KernelPtrArrayTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103DisablePrefetch;
+ using KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs32Sm103 = KernelPtrArrayTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs32Sm103DisablePrefetch;
+diff --git a/include/cutlass/gemm/kernel/sm103_blockscaled_gemm_array_tma_warpspecialized.hpp b/include/cutlass/gemm/kernel/sm103_blockscaled_gemm_array_tma_warpspecialized.hpp
+index e40c06b..6da1e73 100644
+--- a/include/cutlass/gemm/kernel/sm103_blockscaled_gemm_array_tma_warpspecialized.hpp
++++ b/include/cutlass/gemm/kernel/sm103_blockscaled_gemm_array_tma_warpspecialized.hpp
+@@ -796,7 +796,7 @@ public:
+       bool did_batch_change = true;
+       bool requires_clc_query = true;
+       // 2cta: 4x4/4x2/2x4 enable the PF
+-      bool enable_prefetch = shape<0>(AtomThrShapeMNK{}) == 2 and
++      bool enable_prefetch = CollectiveMainloop::kAlwaysPrefetch or shape<0>(AtomThrShapeMNK{}) == 2 and
+                              (size<0>(cluster_shape) == 4 and size<1>(cluster_shape) == 4) or 
+                              (size<0>(cluster_shape) == 4 and size<1>(cluster_shape) == 2) or
+                              (size<0>(cluster_shape) == 2 and size<1>(cluster_shape) == 4);
+@@ -948,7 +948,7 @@ public:
+ 
+       bool requires_clc_query = true;
+       // 2cta: 4x4/4x2/2x4 enable the PF
+-      bool enable_prefetch = shape<0>(AtomThrShapeMNK{}) == 2 and
++      bool enable_prefetch = CollectiveMainloop::kAlwaysPrefetch or shape<0>(AtomThrShapeMNK{}) == 2 and
+                               (size<0>(cluster_shape) == 4 and size<1>(cluster_shape) == 4) or 
+                               (size<0>(cluster_shape) == 4 and size<1>(cluster_shape) == 2) or
+                               (size<0>(cluster_shape) == 2 and size<1>(cluster_shape) == 4);

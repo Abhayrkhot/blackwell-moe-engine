@@ -30,6 +30,24 @@
    "wall_s": 47.0,
    "cost": 0.1232,
    "ok": true
+  },
+  {
+   "stage": "few",
+   "start": "2026-12-29 00:12:21",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 36.9,
+   "cost": 0.0967,
+   "ok": true
+  },
+  {
+   "stage": "fixed",
+   "start": "2026-12-29 00:17:14",
+   "timeout_s": 200,
+   "worst": 0.7599,
+   "wall_s": 37.6,
+   "cost": 0.0984,
+   "ok": true
   }
  ]
 }

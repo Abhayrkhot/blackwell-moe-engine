@@ -1,5 +1,6 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
+#include <map>
 #include "gemm.h"
 #include "quantize.h"
 #include "routing.h"
@@ -36,7 +37,8 @@ static int64_t workspace_bytes(const std::string& name, int E, int N, int K) {
 static void grouped_gemm(const std::string& name, const Tensor& a, const OptT& a_sf, const Tensor& w,
                          const OptT& w_sf, const Tensor& offsets, const OptT& pad_offsets, const Tensor& alpha,
                          Tensor out, Tensor ws, int64_t N, int64_t K, int64_t sm_count, int64_t cluster_m,
-                         int64_t cluster_n, bool raster_n, bool reuse_init) {
+                         int64_t cluster_n, bool raster_n, bool reuse_init,
+                         int64_t min_rows, int64_t max_rows, int64_t part, bool pdl) {
   const auto& k = find(name);
   const auto dev = out.device();
   const int64_t E = alpha.numel(), T = out.numel() / N;
@@ -73,6 +75,9 @@ static void grouped_gemm(const std::string& name, const Tensor& a, const OptT& a
   g.ws_bytes = ws.numel();
   g.sm_count = sm_count, g.cluster_m = cluster_m, g.cluster_n = cluster_n;
   g.raster_n = raster_n, g.reuse_init = reuse_init;
+  g.min_rows = min_rows, g.max_rows = max_rows;
+  TORCH_CHECK(part >= 0 && part <= 2, "part must be 0, 1 or 2");
+  g.part = bme::Part(part), g.pdl = pdl;
   k.run(g, c10::cuda::getCurrentCUDAStream(dev.index()));
 }
 
@@ -200,6 +205,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kernels", [] {
     std::vector<std::string> v;
     for (auto* k : bme::registry()) v.push_back(k->name());
+    return v;
+  });
+  m.def("stages", [] {
+    std::map<std::string, int> v;
+    for (auto* k : bme::registry()) v[k->name()] = k->stages();
     return v;
   });
   m.def("workspace_bytes", &workspace_bytes);
